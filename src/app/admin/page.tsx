@@ -17,6 +17,7 @@ import { useTranslation } from "@/hooks/admin/use-translation";
 import { useEmbeddings } from "@/hooks/admin/use-embeddings";
 import { useOcr } from "@/hooks/admin/use-ocr";
 import { useFeedSettings } from "@/hooks/admin/use-feed-settings";
+import { useTitleStoplist } from "@/hooks/admin/use-title-stoplist";
 
 // UI Components
 import { ConfirmModal } from "@/components/ui/confirm-modal";
@@ -87,6 +88,7 @@ export default function AdminPage() {
   const embeddings = useEmbeddings(setMessage, triggerSuccessAnimation);
   const ocr = useOcr(setMessage, triggerSuccessAnimation);
   const feed = useFeedSettings(setMessage, triggerSuccessAnimation);
+  const titleStoplist = useTitleStoplist(setMessage, triggerSuccessAnimation);
 
   // Handlers
   const handleLogout = async () => {
@@ -190,6 +192,7 @@ export default function AdminPage() {
             }}
             onCancelSync={sync.cancelSync}
             formatDate={formatDate}
+            titleStoplist={titleStoplist}
           />
         );
       case "thumbnails":
