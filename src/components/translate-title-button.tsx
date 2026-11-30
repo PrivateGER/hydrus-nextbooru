@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
+import { isRedundantTranslation } from "@/lib/group-detail-view";
 
 interface TranslateTitleButtonProps {
   groupId: number;
@@ -22,6 +23,9 @@ interface TranslationError {
  * Renders UI for translating a group title.
  * When a translation exists, shows the original title with language info.
  * When no translation exists, shows a translate button.
+ * A translation that adds nothing (same text as the original, or translated
+ * into its own language — e.g. "untitled" EN->EN) renders nothing: the
+ * heading already shows the title and re-translating cannot change it.
  *
  * @param groupId - The ID of the group to translate
  * @param title - The original title
@@ -38,6 +42,7 @@ export function TranslateTitleButton({
   const [error, setError] = useState<TranslationError | null>(null);
 
   const hasTranslation = !!existingTranslation?.translatedTitle;
+  const redundant = isRedundantTranslation(title, existingTranslation);
 
   const handleTranslate = async () => {
     setIsTranslating(true);
@@ -70,17 +75,21 @@ export function TranslateTitleButton({
     }
   };
 
+  if (redundant) return null;
+
   return (
-    <div className="mt-1">
+    <div className="mt-1 min-w-0">
       {hasTranslation ? (
         // Show original title when translation exists (translated is shown in h1)
-        <div className="flex items-center gap-2 text-xs text-zinc-500">
-          <span className="italic" title={title}>{title}</span>
-          <span>({existingTranslation.sourceLanguage?.toUpperCase()})</span>
+        <div className="flex min-w-0 items-center gap-2 text-xs text-zinc-500">
+          <span className="min-w-0 truncate italic" title={title}>{title}</span>
+          {existingTranslation.sourceLanguage && (
+            <span className="shrink-0">({existingTranslation.sourceLanguage.toUpperCase()})</span>
+          )}
           <button
             onClick={handleTranslate}
             disabled={isTranslating}
-            className="text-purple-400 hover:text-purple-300 disabled:opacity-50"
+            className="shrink-0 text-purple-600 hover:text-purple-500 disabled:opacity-50 dark:text-purple-400 dark:hover:text-purple-300"
           >
             {isTranslating ? "..." : "Re-translate"}
           </button>
@@ -90,7 +99,7 @@ export function TranslateTitleButton({
         <button
           onClick={handleTranslate}
           disabled={isTranslating}
-          className="inline-flex items-center gap-1.5 rounded-md bg-purple-600/20 px-2 py-1 text-xs font-medium text-purple-400 transition-colors hover:bg-purple-600/30 disabled:cursor-not-allowed disabled:opacity-50"
+          className="inline-flex items-center gap-1.5 rounded-md bg-purple-600/15 px-2 py-1 text-xs font-medium text-purple-700 transition-colors hover:bg-purple-600/25 dark:bg-purple-600/20 dark:text-purple-400 dark:hover:bg-purple-600/30 disabled:cursor-not-allowed disabled:opacity-50"
         >
           {isTranslating ? (
             <>

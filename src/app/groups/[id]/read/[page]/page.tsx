@@ -4,6 +4,8 @@ import { notFound, redirect } from "next/navigation";
 import { prisma } from "@/lib/db";
 import { MangaReader } from "@/components/reader/manga-reader";
 import { clampPage, parsePageParam, readerHref } from "@/lib/reader";
+import { getGroupFamily } from "@/lib/group-detail";
+import { familyDisplayName } from "@/lib/group-detail-view";
 
 interface ReaderPageProps {
   params: Promise<{ id: string; page: string }>;
@@ -21,38 +23,19 @@ function ReaderSkeleton() {
   );
 }
 
-function groupDisplayTitle(group: {
-  title: string | null;
-  sourceType: string;
-  sourceId: string;
-  translation: { translatedContent: string } | null;
-}): string {
-  return (
-    group.translation?.translatedContent ||
-    group.title ||
-    `${group.sourceType} ${group.sourceId}`
-  );
-}
-
 export async function generateMetadata({ params }: ReaderPageProps): Promise<Metadata> {
   const { id, page } = await params;
   const groupId = parseInt(id, 10);
   if (isNaN(groupId)) return { title: "Not Found - Booru" };
 
-  const group = await prisma.group.findUnique({
-    where: { id: groupId },
-    select: {
-      title: true,
-      sourceType: true,
-      sourceId: true,
-      memberCount: true,
-      translation: { select: { translatedContent: true } },
-    },
-  });
-  if (!group) return { title: "Not Found - Booru" };
+  const [family, group] = await Promise.all([
+    getGroupFamily(groupId),
+    prisma.group.findUnique({ where: { id: groupId }, select: { memberCount: true } }),
+  ]);
+  if (!family || !group) return { title: "Not Found - Booru" };
 
   return {
-    title: `${groupDisplayTitle(group)} · ${page}/${group.memberCount} - Booru`,
+    title: `${familyDisplayName(family)} · ${page}/${group.memberCount} - Booru`,
     // Reader pages are transient viewing state; don't index them.
     robots: { index: false },
   };
@@ -83,34 +66,33 @@ async function GroupReaderContent({ params }: ReaderPageProps) {
   const requestedPage = parsePageParam(rawPage);
   if (requestedPage === null) notFound();
 
-  const group = await prisma.group.findUnique({
-    where: { id: groupId },
-    select: {
-      id: true,
-      title: true,
-      sourceType: true,
-      sourceId: true,
-      translation: { select: { translatedContent: true } },
-      posts: {
-        select: {
-          post: {
-            select: {
-              hash: true,
-              width: true,
-              height: true,
-              blurhash: true,
-              mimeType: true,
-              extension: true,
+  const [group, family] = await Promise.all([
+    prisma.group.findUnique({
+      where: { id: groupId },
+      select: {
+        id: true,
+        posts: {
+          select: {
+            post: {
+              select: {
+                hash: true,
+                width: true,
+                height: true,
+                blurhash: true,
+                mimeType: true,
+                extension: true,
+              },
             },
           },
+          // Same ordering as the group page and post-page filmstrips.
+          orderBy: [{ position: "asc" }, { postId: "asc" }],
         },
-        // Same ordering as the group page and post-page filmstrips.
-        orderBy: [{ position: "asc" }, { postId: "asc" }],
       },
-    },
-  });
+    }),
+    getGroupFamily(groupId),
+  ]);
 
-  if (!group) notFound();
+  if (!group || !family) notFound();
   if (group.posts.length === 0) redirect(`/groups/${group.id}`);
 
   const page = clampPage(requestedPage, group.posts.length);
@@ -125,7 +107,8 @@ async function GroupReaderContent({ params }: ReaderPageProps) {
       // re-render this server component, so the key stays put while reading.
       key={`${group.id}:${page}`}
       groupId={group.id}
-      title={groupDisplayTitle(group)}
+      // The family's shared title: a Pixiv group shows its collection's title.
+      title={familyDisplayName(family)}
       pages={group.posts.map((pg) => pg.post)}
       initialPage={page}
     />
