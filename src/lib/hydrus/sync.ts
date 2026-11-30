@@ -3,7 +3,9 @@ import { HydrusClient } from "./client";
 import type { HydrusFileMetadata, HydrusSearchResponse } from "./types";
 import { parseTag, normalizeTagForStorage } from "./tag-mapper";
 import { parseSourceUrls } from "./url-parser";
-import { extractTitleGroups } from "./title-grouper";
+import { extractTitleGroups, type TitleGroupingOptions } from "./title-grouper";
+import { ensureTitleGroupRules } from "./title-group-reconcile";
+import { loadTitleGroupRules } from "./title-group-settings";
 import { TagCategory, SourceType, Prisma, ThumbnailStatus } from "@/generated/prisma/client";
 import { invalidateAllCaches } from "@/lib/cache";
 import { warmFeedCache } from "@/lib/feed";
@@ -118,7 +120,7 @@ interface BatchParseResult {
  * pre-population, and record per-file key lists so the per-file processing
  * phase never has to re-parse metadata.
  */
-function parseBatch(files: HydrusFileMetadata[]): BatchParseResult {
+function parseBatch(files: HydrusFileMetadata[], titleOptions: TitleGroupingOptions): BatchParseResult {
   const uniqueTags = new Map<string, { name: string; category: TagCategory }>();
   const uniqueGroups = new Map<string, GroupData>();
   const fileRefs: ParsedFileRefs[] = new Array(files.length);
@@ -152,7 +154,7 @@ function parseBatch(files: HydrusFileMetadata[]): BatchParseResult {
     }
 
     // Title-based groups (from title: tags)
-    for (const titleGroup of extractTitleGroups(file)) {
+    for (const titleGroup of extractTitleGroups(file, titleOptions)) {
       const key = `${titleGroup.sourceType}:${titleGroup.sourceId}`;
       if (!uniqueGroups.has(key)) {
         uniqueGroups.set(key, {
@@ -314,7 +316,8 @@ async function processBatchWithPrepopulation(
   progress: SyncProgress,
   onProgress: (progress: SyncProgress) => void,
   persistProgress: (progress: SyncProgress) => Promise<void>,
-  phashSkipEnabled: boolean
+  phashSkipEnabled: boolean,
+  titleOptions: TitleGroupingOptions
 ): Promise<void> {
   return withSpan("sync.processBatch", async (batchSpan) => {
     batchSpan.setAttributes({
@@ -323,7 +326,7 @@ async function processBatchWithPrepopulation(
     });
 
     // Phase 1: Parse every file once, then pre-populate all unique tags/groups
-    const { uniqueTags, uniqueGroups, fileRefs } = parseBatch(files);
+    const { uniqueTags, uniqueGroups, fileRefs } = parseBatch(files, titleOptions);
 
     const tagIds = await withSpan("sync.bulkEnsureTags", async () => {
       return bulkEnsureTags(uniqueTags);
@@ -1104,6 +1107,27 @@ async function ensurePhashVersion(isFullSync: boolean): Promise<boolean> {
   return true;
 }
 
+/**
+ * Reconcile title groups if their rules changed, returning the rules batches
+ * group files with. Never fails the sync: a reconcile error is recorded on
+ * the progress and the stored fingerprint stays stale, so the next sync
+ * retries.
+ */
+async function prepareTitleGroupRules(progress: SyncProgress): Promise<TitleGroupingOptions> {
+  try {
+    return await withSpan("sync.reconcileTitleGroups", () => ensureTitleGroupRules());
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    recordSyncError(progress, `Title group reconciliation failed: ${message}`);
+    syncLog.error({ error: message }, "Title group reconciliation failed; continuing sync");
+    try {
+      return await loadTitleGroupRules();
+    } catch {
+      return {};
+    }
+  }
+}
+
 // =============================================================================
 // MAIN SYNC FUNCTION
 // =============================================================================
@@ -1153,6 +1177,12 @@ export async function syncFromHydrus(options: SyncOptions = {}): Promise<SyncPro
     // already-stored entries. A filtered sync with a version mismatch
     // disables skip-by-hash instead of clearing the global table.
     const phashSkipEnabled = await ensurePhashVersion(isFullSync);
+
+    // Converge stored title groups on the current grouping rules (code
+    // version + admin stoplist) before any batch groups files with them.
+    // Runs under the sync lock; a failure is recorded and retried by the next
+    // sync, while batches still group new files with the current rules.
+    const titleOptions = await prepareTitleGroupRules(progress);
 
     // Search for files
     progress.phase = "searching";
@@ -1250,7 +1280,8 @@ export async function syncFromHydrus(options: SyncOptions = {}): Promise<SyncPro
             progress,
             onProgress,
             persistProgress,
-            phashSkipEnabled
+            phashSkipEnabled,
+            titleOptions
           );
 
           progress.phase = "fetching";
