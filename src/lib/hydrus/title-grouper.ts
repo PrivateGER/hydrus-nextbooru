@@ -296,6 +296,11 @@ function* currentDisplayTags(metadata: HydrusFileMetadata): Generator<string> {
   }
 }
 
+/** A known page number beats none; otherwise the smaller one wins. */
+function isBetterPosition(candidate: number, current: number): boolean {
+  return candidate > 0 && (current === 0 || candidate < current);
+}
+
 interface FileTitleTags {
   titles: string[];
   pagePosition: number; // 1-indexed from a page: tag, 0 when absent
@@ -318,13 +323,12 @@ function readFileTitleTags(tags: Iterable<string>): FileTitleTags {
       continue;
     }
 
-    // Match page: namespace (case insensitive); first valid one wins
+    // Match page: namespace (case insensitive); the smallest valid one wins,
+    // independent of tag order
     if (lower.startsWith("page:")) {
-      if (result.pagePosition === 0) {
-        const pageNum = parseInt(tag.substring(5).trim(), 10);
-        if (!isNaN(pageNum) && pageNum > 0) {
-          result.pagePosition = pageNum; // Keep as 1-indexed (user's source of truth)
-        }
+      const pageNum = parseInt(tag.substring(5).trim(), 10);
+      if (!isNaN(pageNum) && isBetterPosition(pageNum, result.pagePosition)) {
+        result.pagePosition = pageNum; // Keep as 1-indexed (user's source of truth)
       }
       continue;
     }
@@ -370,18 +374,26 @@ export function extractTitleGroupsFromTags(
 ): TitleGroup[] {
   const { titles, pagePosition, characterKeys } = readFileTitleTags(tags);
   const groups: TitleGroup[] = [];
-  const seen = new Set<string>();
+  const seen = new Map<string, TitleGroup>();
 
   for (const title of titles) {
     const group = parseTitleGroup(title, options.extraPlaceholders);
-    if (!group || seen.has(group.sourceId)) continue;
+    if (!group) continue;
+    const existing = seen.get(group.sourceId);
+    if (existing) {
+      // Several spellings of one title ("Work", "Work - pg2"): keep the
+      // smallest page number any of them carries, so the result does not
+      // depend on tag order (Hydrus services vs stored tags).
+      if (pagePosition === 0 && isBetterPosition(group.position, existing.position)) {
+        existing.position = group.position;
+      }
+      continue;
+    }
     if (characterKeys.has(titleComparisonKey(group.normalizedTitle))) continue;
-    seen.add(group.sourceId);
     // Use page: tag position if available, otherwise use parsed position from title
-    groups.push({
-      ...group,
-      position: pagePosition > 0 ? pagePosition : group.position,
-    });
+    const accepted = { ...group, position: pagePosition > 0 ? pagePosition : group.position };
+    seen.set(group.sourceId, accepted);
+    groups.push(accepted);
   }
 
   if (groups.length > MAX_TITLE_GROUPS_PER_FILE) {

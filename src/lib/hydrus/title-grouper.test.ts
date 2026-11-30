@@ -324,6 +324,24 @@ describe('reused images with many titles', () => {
   });
 });
 
+describe('positions', () => {
+  it('does not depend on the order of title tags that name the same work', () => {
+    const forward = extractTitleGroupsFromTags(['title:lost in the cave', 'title:lost in the cave - pg3']);
+    const backward = extractTitleGroupsFromTags(['title:lost in the cave - pg3', 'title:lost in the cave']);
+    expect(forward).toEqual([expect.objectContaining({ sourceId: 'lost in the cave', position: 3 })]);
+    expect(backward).toEqual(forward);
+  });
+
+  it('does not depend on the order of page: tags', () => {
+    expect(extractTitleGroupsFromTags(['title:work', 'page:7', 'page:2'])[0].position).toBe(2);
+    expect(extractTitleGroupsFromTags(['page:2', 'title:work', 'page:7'])[0].position).toBe(2);
+  });
+
+  it('lets a page: tag win over page numbers in titles', () => {
+    expect(extractTitleGroupsFromTags(['title:work 3', 'title:work 1', 'page:9'])[0].position).toBe(9);
+  });
+});
+
 describe('extractTitleGroupsFromTags', () => {
   it('groups stored tag strings exactly like file metadata', () => {
     const tags = ['title:The Loop - 1/2', 'page:7', 'character:tifa lockhart', 'title:tifa lockhart', 'artist:someone'];
