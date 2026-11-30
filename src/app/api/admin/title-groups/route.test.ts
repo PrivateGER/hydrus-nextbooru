@@ -20,8 +20,10 @@ vi.mock("@/lib/hydrus/title-group-settings", async (importOriginal) => ({
 
 import { GET, PUT } from "./route";
 
-const put = (body: string) =>
-  PUT(new NextRequest("http://localhost/api/admin/title-groups", { method: "PUT", body }));
+// The admin guard's failure response is typed optional; tests always get one.
+const put = async (body: string) =>
+  (await PUT(new NextRequest("http://localhost/api/admin/title-groups", { method: "PUT", body })))!;
+const get = async () => (await GET())!;
 
 describe("/api/admin/title-groups", () => {
   beforeEach(() => {
@@ -32,7 +34,7 @@ describe("/api/admin/title-groups", () => {
   });
 
   it("reports the stored stoplist and whether a sync still has to apply it", async () => {
-    const response = await GET();
+    const response = await get();
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual(expect.objectContaining({ stoplist: "うずめ", entries: 1, pendingReconcile: false }));
   });
@@ -59,7 +61,7 @@ describe("/api/admin/title-groups", () => {
       authorized: false,
       response: NextResponse.json({ error: "Unauthorized" }, { status: 401 }),
     });
-    expect((await GET()).status).toBe(401);
+    expect((await get()).status).toBe(401);
     expect((await put(JSON.stringify({ stoplist: "" }))).status).toBe(401);
     expect(mocks.setTitleStoplist).not.toHaveBeenCalled();
   });
