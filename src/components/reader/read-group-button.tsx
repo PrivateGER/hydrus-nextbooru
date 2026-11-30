@@ -8,6 +8,12 @@ import { deserializeProgress, progressKey, readerHref } from "@/lib/reader";
 interface ReadGroupButtonProps {
   groupId: number;
   postCount: number;
+  /**
+   * "default": the group page's primary button (+ "start over" button).
+   * "compact": a small pill for listing cards; same Read/Continue logic, no
+   * start-over button, and the "Continue" word collapses on narrow screens.
+   */
+  variant?: "default" | "compact";
 }
 
 /**
@@ -16,7 +22,7 @@ interface ReadGroupButtonProps {
  * Renders the plain "Read" state on the server and only upgrades after
  * hydration, so there is no mismatch.
  */
-export function ReadGroupButton({ groupId, postCount }: ReadGroupButtonProps) {
+export function ReadGroupButton({ groupId, postCount, variant = "default" }: ReadGroupButtonProps) {
   const [resumePage, setResumePage] = useState<number | null>(null);
 
   // Deferred like post-grid's layout restore: reading localStorage after
@@ -42,6 +48,29 @@ export function ReadGroupButton({ groupId, postCount }: ReadGroupButtonProps) {
   // Same threshold as the other reader entry points (groups listing,
   // post-page filmstrips): a single-image group has nothing to page through.
   if (postCount <= 1) return null;
+
+  if (variant === "compact") {
+    return (
+      <Link
+        href={readerHref(groupId, resumePage ?? 1)}
+        // Reader routes load every group member and listings render dozens
+        // of these; don't prefetch on view.
+        prefetch={false}
+        className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-blue-500/10 px-3 py-1 text-sm font-medium text-blue-600 transition-colors hover:bg-blue-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:text-blue-400"
+        title={resumePage !== null ? `Continue reading from page ${resumePage}` : "Open in reader"}
+      >
+        <BookOpenIcon className="h-4 w-4" aria-hidden="true" />
+        {resumePage !== null ? (
+          <>
+            <span className="sr-only sm:not-sr-only">Continue · </span>
+            p. {resumePage}
+          </>
+        ) : (
+          "Read"
+        )}
+      </Link>
+    );
+  }
 
   return (
     <div className="flex items-center gap-2">
