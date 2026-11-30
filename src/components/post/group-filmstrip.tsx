@@ -2,15 +2,16 @@
 
 import Link from "next/link";
 import { useEffect, useRef } from "react";
-import { ChevronLeftIcon, ChevronRightIcon } from "@heroicons/react/24/outline";
 import { ThumbnailCard } from "../thumbnail-card";
 import { Filmstrip } from "../filmstrip";
+import { GroupNavStatus } from "./group-nav-status";
 import { buildPostUrl } from "@/lib/post-navigation";
+import { groupPageHref } from "@/lib/group-page";
+import { hiddenRuns, stripItemLabel, type HiddenRun } from "@/lib/filmstrip-groups";
 import type { PostSummary } from "@/types/post";
 
 interface GroupPost {
   post: PostSummary;
-  position: number | null;
 }
 
 interface GroupFilmstripProps {
@@ -36,6 +37,8 @@ interface GroupFilmstripProps {
   offset?: number;
   /** Full group size when `posts` is a window of the group. */
   total?: number;
+  /** Accessible name of the strip (e.g. the group's title). */
+  label?: string;
 }
 
 /**
@@ -51,6 +54,7 @@ export function GroupFilmstrip({
   heightClass = "h-32",
   offset = 0,
   total = posts.length,
+  label,
 }: GroupFilmstripProps) {
   const currentRef = useRef<HTMLAnchorElement>(null);
 
@@ -81,53 +85,33 @@ export function GroupFilmstrip({
 
   const windowIndex = posts.findIndex(pg => pg.post.hash === currentHash);
   const currentIndex = windowIndex === -1 ? -1 : offset + windowIndex;
-  const totalPosts = total;
-  const hiddenBefore = offset;
-  const hiddenAfter = total - offset - posts.length;
+  const hidden = hiddenRuns(offset, posts.length, total);
 
   return (
     <div className="space-y-2">
-      {/* Position counter */}
       {currentIndex !== -1 && (
-        <div className="flex items-center gap-2 text-sm text-zinc-500 dark:text-zinc-400">
-          <span className="font-medium text-zinc-800 dark:text-zinc-200">
-            {currentIndex + 1} / {totalPosts}
-          </span>
-          <span className="text-zinc-500 dark:text-zinc-400">in group</span>
-          {isActiveNav ? (
-            <span
-              className="inline-flex items-center gap-1 rounded-full bg-blue-100 px-2 py-0.5 text-xs font-medium text-blue-700 dark:bg-blue-500/20 dark:text-blue-400"
-              title="Arrow keys and swipes move through this group"
-            >
-              <ChevronLeftIcon className="h-3 w-3" />
-              <ChevronRightIcon className="h-3 w-3" />
-              navigating this group
-            </span>
-          ) : switchNavUrl ? (
-            <Link
-              href={switchNavUrl}
-              className="inline-flex items-center gap-1 rounded-full bg-zinc-100 px-2 py-0.5 text-xs font-medium text-zinc-500 transition-colors hover:bg-blue-100 hover:text-blue-700 dark:bg-zinc-700/50 dark:text-zinc-400 dark:hover:bg-blue-500/20 dark:hover:text-blue-400"
-              title="Make arrow keys and swipes move through this group"
-            >
-              <ChevronLeftIcon className="h-3 w-3" />
-              <ChevronRightIcon className="h-3 w-3" />
-              navigate this group
-            </Link>
-          ) : null}
-        </div>
+        <GroupNavStatus
+          ordinal={currentIndex + 1}
+          total={total}
+          isActiveNav={isActiveNav}
+          switchNavUrl={switchNavUrl}
+        />
       )}
 
-      <Filmstrip scrollAmount={200}>
-        {hiddenBefore > 0 && groupId !== undefined && (
-          <TruncationLink groupId={groupId} count={hiddenBefore} />
+      <Filmstrip scrollAmount={200} label={label}>
+        {hidden.before && groupId !== undefined && (
+          <TruncationLink groupId={groupId} run={hidden.before} side="before" />
         )}
         {posts.map((pg, index) => {
           const isCurrent = pg.post.hash === currentHash;
+          const ordinal = offset + index + 1;
           return (
             <Link
               key={pg.post.hash}
               ref={isCurrent ? currentRef : null}
               href={buildPostUrl(pg.post.hash, groupId)}
+              aria-label={stripItemLabel(ordinal, total)}
+              aria-current={isCurrent ? "page" : undefined}
               className={`relative shrink-0 rounded-lg bg-zinc-300 dark:bg-zinc-700 snap-start transition-all duration-200 ${
                 isCurrent
                   ? "ring-2 ring-blue-500 scale-[1.02]"
@@ -145,34 +129,54 @@ export function GroupFilmstrip({
                 className="rounded-lg"
               >
                 {/* Ordinal badge (1-based reading order; raw Hydrus positions
-                    can be sparse or duplicated, so show the ordinal) */}
-                <span className={`absolute bottom-1.5 right-1.5 rounded-md px-2 py-0.5 text-xs font-semibold ${
-                  isCurrent
-                    ? "bg-blue-500 text-white"
-                    : "bg-black/70 text-white"
-                }`}>
-                  {offset + index + 1}
+                    can be sparse or duplicated, so show the ordinal). The
+                    link's aria-label already names it. */}
+                <span
+                  aria-hidden="true"
+                  className={`absolute bottom-1.5 right-1.5 rounded-md px-2 py-0.5 text-xs font-semibold ${
+                    isCurrent
+                      ? "bg-blue-500 text-white"
+                      : "bg-black/70 text-white"
+                  }`}
+                >
+                  {ordinal}
                 </span>
               </ThumbnailCard>
             </Link>
           );
         })}
-        {hiddenAfter > 0 && groupId !== undefined && (
-          <TruncationLink groupId={groupId} count={hiddenAfter} />
+        {hidden.after && groupId !== undefined && (
+          <TruncationLink groupId={groupId} run={hidden.after} side="after" />
         )}
       </Filmstrip>
     </div>
   );
 }
 
-function TruncationLink({ groupId, count }: { groupId: number; count: number }) {
+/**
+ * "+N" tile at a windowed strip's end. Opens the paginated group page at the
+ * hidden member adjacent to the window, so it lands on the right page.
+ */
+function TruncationLink({
+  groupId,
+  run,
+  side,
+}: {
+  groupId: number;
+  run: HiddenRun;
+  side: "before" | "after";
+}) {
+  const description = `${run.count} more ${side === "before" ? "earlier" : "later"} ${
+    run.count === 1 ? "page" : "pages"
+  } in this group`;
   return (
     <Link
-      href={`/groups/${groupId}`}
+      href={groupPageHref(groupId, run.nearestOrdinal)}
       className="flex w-20 shrink-0 self-stretch snap-start items-center justify-center rounded-lg bg-zinc-100 text-sm font-medium text-zinc-500 transition-colors hover:bg-zinc-200 hover:text-zinc-800 dark:bg-zinc-700/50 dark:text-zinc-400 dark:hover:bg-zinc-700 dark:hover:text-zinc-200"
-      title={`${count} more in this group`}
+      aria-label={description}
+      title={description}
     >
-      +{count}
+      +{run.count}
     </Link>
   );
 }
