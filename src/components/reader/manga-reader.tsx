@@ -23,6 +23,7 @@ import {
   stepPage,
 } from "@/lib/reader";
 import { buildPostUrl } from "@/lib/post-navigation";
+import { groupPageHref } from "@/lib/group-page";
 
 export interface ReaderPage {
   hash: string;
@@ -272,7 +273,8 @@ export function MangaReader({ groupId, title, pages, initialPage }: MangaReaderP
     };
   }, []);
 
-  const exitHref = `/groups/${groupId}#p${page}`;
+  // The group page is paginated: land on the page holding this ordinal.
+  const exitHref = groupPageHref(groupId, page);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
