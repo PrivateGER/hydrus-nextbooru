@@ -1,5 +1,15 @@
 import { describe, it, expect } from 'vitest';
-import { deriveTitleSourceId, extractTitleGroups } from '@/lib/hydrus/title-grouper';
+import {
+  deriveTitleSourceId,
+  extractTitleGroups,
+  extractTitleGroupsFromTags,
+  isPlaceholderTitle,
+  MAX_TITLE_GROUPS_PER_FILE,
+  normalizeTitle,
+  parseTitleStoplist,
+  stripTitleSeparators,
+  titleComparisonKey,
+} from '@/lib/hydrus/title-grouper';
 import { createMockFileMetadata } from '@/test/mocks/fixtures/hydrus-metadata';
 
 // The legacy 32-bit djb2 hash, kept here only to prove the new scheme avoids a
@@ -160,5 +170,166 @@ describe('deriveTitleSourceId', () => {
     expect(ga).toHaveLength(1);
     expect(gb).toHaveLength(1);
     expect(ga[0].sourceId).not.toBe(gb[0].sourceId);
+  });
+});
+
+function titlesOf(tags: string[], extraPlaceholders?: ReadonlySet<string>): string[] {
+  return extractTitleGroups(createMetadataWithTags(tags), { extraPlaceholders }).map((g) => g.normalizedTitle);
+}
+
+describe('title normalisation', () => {
+  it.each([
+    ['The Loop - 1/2', 'The Loop'],
+    ['ttibas - part 16: mol - 2/3', 'ttibas - part 16: mol'],
+    ['succubus empire re-begin- 1/3', 'succubus empire re-begin'],
+    ['develop (2) / 3', 'develop (2)'],
+    ['develop (2) _ 3', 'develop (2)'],
+    ["edgar's escape: 4", "edgar's escape"],
+    ['Mol: Chapter 2', 'Mol'],
+    ['Foo (1/3', 'Foo'],
+  ])('strips separators left after the page number: %s', (raw, base) => {
+    expect(normalizeTitle(raw).baseTitle).toBe(base);
+  });
+
+  it('keeps the page number as position when stripping separators', () => {
+    expect(normalizeTitle('The Loop - 2/2')).toEqual({ baseTitle: 'The Loop', position: 2 });
+  });
+
+  it('does not strip a sequel number exposed by separator removal', () => {
+    expect(normalizeTitle('the loop 2 - 1/2').baseTitle).toBe('the loop 2');
+  });
+
+  it('drops a separator dangling after whitespace even without a page number', () => {
+    expect(normalizeTitle('tocs -').baseTitle).toBe('tocs');
+    expect(normalizeTitle('kurokawa kidnapped /').baseTitle).toBe('kurokawa kidnapped');
+    expect(normalizeTitle('Bar 【').baseTitle).toBe('Bar');
+  });
+
+  it('keeps separators that are part of the title', () => {
+    expect(normalizeTitle('the mummy -origin-').baseTitle).toBe('the mummy -origin-');
+    expect(normalizeTitle('the mummy -origin- 1/3').baseTitle).toBe('the mummy -origin-');
+    expect(normalizeTitle('アスカちゃんスク水緊縛 -その3-').baseTitle).toBe('アスカちゃんスク水緊縛 -その3-');
+    expect(normalizeTitle('re-begin-').baseTitle).toBe('re-begin-');
+    expect(normalizeTitle('Nier: Automata').baseTitle).toBe('Nier: Automata');
+    expect(normalizeTitle("she's not going anywhere...").baseTitle).toBe("she's not going anywhere...");
+  });
+
+  it('does not read a trailing date as a page fraction', () => {
+    expect(normalizeTitle('twitterまとめ2021/06/06')).toEqual({ baseTitle: 'twitterまとめ2021/06/06', position: 0 });
+    expect(normalizeTitle('pixivリクエスト納品2024/05').baseTitle).toBe('pixivリクエスト納品2024/05');
+    expect(normalizeTitle('skeb2023-05-05').baseTitle).toBe('skeb2023-05-05');
+  });
+
+  it('groups separator variants of one work together', () => {
+    const a = extractTitleGroups(createMetadataWithTags(['title:develop (2) / 3']));
+    const b = extractTitleGroups(createMetadataWithTags(['title:develop (2) _ 4']));
+    const c = extractTitleGroups(createMetadataWithTags(['title:develop (2) - 5']));
+    expect(a[0].sourceId).toBe('develop (2)');
+    expect(b[0].sourceId).toBe(a[0].sourceId);
+    expect(c[0].sourceId).toBe(a[0].sourceId);
+  });
+
+  it('keeps "(images only)" editions as their own group', () => {
+    const [text] = extractTitleGroups(createMetadataWithTags(['title:rubber drones (komi)']));
+    const [images] = extractTitleGroups(createMetadataWithTags(['title:rubber drones (komi) (images only)']));
+    expect(images.sourceId).not.toBe(text.sourceId);
+  });
+
+  it('strips separators from translated text the same way', () => {
+    expect(stripTitleSeparators('The Loop -')).toBe('The Loop');
+    expect(stripTitleSeparators('The Loop')).toBe('The Loop');
+  });
+});
+
+describe('placeholder titles', () => {
+  it.each([
+    'untitled', 'Untitled 3', 'UNTITLED - 2/5', '無題', '无题', 'no title', '【skeb】', '[Commission]',
+    'commission 01', 'まとめ', 'rkgk', 'sketch', 'リクエスト', '...', '???', '2020 0212', '❤️',
+  ])('rejects %s', (raw) => {
+    expect(titlesOf([`title:${raw}`])).toEqual([]);
+  });
+
+  it.each([
+    'twitterまとめ2021/06/06', 'commission: dominique\'s', 'Untitled Goose Saga', 'sketchbook of mia', 'skeb絵まとめ',
+  ])('keeps a real title that merely contains a placeholder word: %s', (raw) => {
+    expect(titlesOf([`title:${raw}`])).toHaveLength(1);
+  });
+
+  it('matches regardless of case, width and surrounding punctuation', () => {
+    expect(isPlaceholderTitle('ＵＮＴＩＴＬＥＤ')).toBe(true);
+    expect(isPlaceholderTitle('~ sketch ~')).toBe(true);
+    expect(titleComparisonKey('  【Ｓｋｅｂ】 ')).toBe('skeb');
+  });
+
+  it('applies an extra stoplist in comparison-key form', () => {
+    const extra = new Set(parseTitleStoplist('うずめ\n\n  NTR  \n'));
+    expect([...extra]).toEqual(['ntr', 'うずめ']);
+    expect(titlesOf(['title:うずめ'], extra)).toEqual([]);
+    expect(titlesOf(['title:ntr 77'], extra)).toEqual([]);
+    expect(titlesOf(['title:ntr story'], extra)).toEqual(['ntr story']);
+    expect(titlesOf(['title:うずめ'])).toEqual(['うずめ']);
+  });
+
+  it('parses an empty stoplist to no keys', () => {
+    expect(parseTitleStoplist('')).toEqual([]);
+    expect(parseTitleStoplist(' \n\r\n ')).toEqual([]);
+  });
+});
+
+describe('character-name titles', () => {
+  it('rejects a title equal to a character tagged on the same file', () => {
+    expect(titlesOf(['title:Bowsette', 'character:bowsette'])).toEqual([]);
+    expect(titlesOf(['title:tifa lockhart 3', 'character:tifa lockhart'])).toEqual([]);
+  });
+
+  it('matches the character without its series qualifier or by its quoted nickname', () => {
+    expect(titlesOf(['title:noel', 'character:noel (hololive)'])).toEqual([]);
+    expect(titlesOf(['title:D.Va', 'character:hana "d.va" song'])).toEqual([]);
+  });
+
+  it('keeps titles that only mention the character', () => {
+    expect(titlesOf(['title:tifa lockhart in trouble', 'character:tifa lockhart'])).toEqual(['tifa lockhart in trouble']);
+  });
+
+  it('keeps a character-name title when the character is not tagged on the file', () => {
+    expect(titlesOf(['title:bowsette'])).toEqual(['bowsette']);
+  });
+
+  it('ignores non-character tags with the same name', () => {
+    expect(titlesOf(['title:constraints', 'series:constraints'])).toEqual(['constraints']);
+    expect(titlesOf(['title:locker room', 'locker room'])).toEqual(['locker room']);
+  });
+});
+
+describe('reused images with many titles', () => {
+  const titles = (n: number) => Array.from({ length: n }, (_, i) => `title:promoted work ${String.fromCharCode(97 + i)}`);
+
+  it(`keeps every group for a file with ${MAX_TITLE_GROUPS_PER_FILE} distinct titles`, () => {
+    expect(titlesOf(titles(MAX_TITLE_GROUPS_PER_FILE))).toHaveLength(MAX_TITLE_GROUPS_PER_FILE);
+  });
+
+  it('joins no title group when a file carries more distinct titles than the cap', () => {
+    expect(titlesOf(titles(MAX_TITLE_GROUPS_PER_FILE + 1))).toEqual([]);
+    expect(titlesOf(titles(26))).toEqual([]);
+  });
+
+  it('counts titles after normalisation, so page variants of one title count once', () => {
+    const pages = Array.from({ length: 30 }, (_, i) => `title:one work ${i + 1}`);
+    expect(titlesOf(pages)).toEqual(['one work']);
+  });
+
+  it('does not count rejected titles towards the cap', () => {
+    const tags = [...titles(MAX_TITLE_GROUPS_PER_FILE), 'title:untitled', 'title:...', 'title:bowsette', 'character:bowsette'];
+    expect(titlesOf(tags)).toHaveLength(MAX_TITLE_GROUPS_PER_FILE);
+  });
+});
+
+describe('extractTitleGroupsFromTags', () => {
+  it('groups stored tag strings exactly like file metadata', () => {
+    const tags = ['title:The Loop - 1/2', 'page:7', 'character:tifa lockhart', 'title:tifa lockhart', 'artist:someone'];
+    expect(extractTitleGroupsFromTags(tags)).toEqual(extractTitleGroups(createMetadataWithTags(tags)));
+    expect(extractTitleGroupsFromTags(tags)).toEqual([
+      expect.objectContaining({ sourceId: 'the loop', normalizedTitle: 'The Loop', position: 7 }),
+    ]);
   });
 });
