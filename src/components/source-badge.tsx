@@ -1,3 +1,8 @@
+/** Human label for a source type ("TITLE" -> "Collection"), matching the badge. */
+export function sourceTypeLabel(sourceType: string): string {
+  return SOURCE_CONFIG[sourceType]?.label ?? sourceType.charAt(0) + sourceType.slice(1).toLowerCase();
+}
+
 interface SourceBadgeProps {
   sourceType: string;
 }
