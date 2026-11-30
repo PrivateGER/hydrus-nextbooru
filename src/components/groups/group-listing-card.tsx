@@ -137,7 +137,7 @@ export function GroupListingCard({ group }: GroupListingCardProps) {
 
       {/* Preview filmstrip: badges are 1-based reading ordinals (index + 1),
           matching the group page and post filmstrip, never raw positions. */}
-      <div className="flex snap-x gap-2 overflow-x-auto p-0.5 pb-2 scrollbar-thin scrollbar-track-transparent scrollbar-thumb-zinc-300 dark:scrollbar-thumb-zinc-600">
+      <div className="relative flex snap-x gap-2 overflow-x-auto p-0.5 pb-2 scrollbar-thin scrollbar-track-transparent scrollbar-thumb-zinc-300 dark:scrollbar-thumb-zinc-600">
         {group.posts.map((pg, index) => {
           const ordinal = index + 1;
           return (
@@ -173,7 +173,7 @@ export function GroupListingCard({ group }: GroupListingCardProps) {
         {remaining > 0 && (
           <Link
             href={groupPageHref(primary.id, group.posts.length + 1)}
-            className={`flex h-36 w-24 shrink-0 flex-col items-center justify-center gap-1 rounded-lg bg-zinc-200 text-zinc-500 transition-all duration-200 hover:bg-zinc-300 hover:text-zinc-700 dark:bg-zinc-700/80 dark:text-zinc-400 dark:hover:bg-zinc-600 dark:hover:text-zinc-200 sm:h-44 sm:w-28 ${FOCUS_RING}`}
+            className={`relative flex h-36 w-24 shrink-0 flex-col items-center justify-center gap-1 rounded-lg bg-zinc-200 text-zinc-500 transition-all duration-200 hover:bg-zinc-300 hover:text-zinc-700 dark:bg-zinc-700/80 dark:text-zinc-400 dark:hover:bg-zinc-600 dark:hover:text-zinc-200 sm:h-44 sm:w-28 ${FOCUS_RING}`}
           >
             <span className="text-2xl font-bold">+{remaining}</span>
             <span className="text-xs">
