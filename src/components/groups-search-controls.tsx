@@ -134,8 +134,10 @@ export function GroupsSearchControls({
 
   return (
     <form onSubmit={handleSubmit} className="w-full">
-      <div className="flex flex-col gap-2 rounded-lg border border-zinc-300 bg-white px-3 py-2 focus-within:border-zinc-400 focus-within:ring-1 focus-within:ring-zinc-400 dark:border-zinc-700 dark:bg-zinc-800 dark:focus-within:border-zinc-500 dark:focus-within:ring-zinc-500 md:flex-row md:items-center">
-        <label className="flex min-w-0 flex-1 items-center gap-2">
+      {/* Phones: search on the first row, creator + buttons on the second.
+          md+: everything on one row. */}
+      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-zinc-300 bg-white px-3 py-2 focus-within:border-zinc-400 focus-within:ring-1 focus-within:ring-zinc-400 dark:border-zinc-700 dark:bg-zinc-800 dark:focus-within:border-zinc-500 dark:focus-within:ring-zinc-500 md:flex-nowrap">
+        <label className="flex min-w-0 basis-full items-center gap-2 md:flex-1 md:basis-0">
           <span className="sr-only">Search groups</span>
           <MagnifyingGlassIcon className="h-5 w-5 shrink-0 text-zinc-400 dark:text-zinc-500" aria-hidden="true" />
           <input
@@ -147,7 +149,9 @@ export function GroupsSearchControls({
           />
         </label>
 
-        <div className="relative flex min-w-0 flex-1 items-center gap-2 border-t border-zinc-200 pt-2 dark:border-zinc-700 md:border-l md:border-t-0 md:pl-3 md:pt-0">
+        <div className="h-px basis-full bg-zinc-200 dark:bg-zinc-700 md:hidden" aria-hidden="true" />
+
+        <div className="relative flex min-w-0 flex-1 basis-0 items-center gap-2 md:border-l md:border-zinc-200 md:pl-3 md:dark:border-zinc-700">
           <label className="flex min-w-0 flex-1 items-center gap-2">
             <span className="sr-only">Filter by creator</span>
             <UserIcon className="h-5 w-5 shrink-0 text-zinc-400 dark:text-zinc-500" aria-hidden="true" />
@@ -188,7 +192,7 @@ export function GroupsSearchControls({
           )}
         </div>
 
-        <div className="flex items-center justify-end gap-2">
+        <div className="flex shrink-0 items-center justify-end gap-1 sm:gap-2">
           {hasFilters && (
             <button
               type="button"
@@ -196,7 +200,7 @@ export function GroupsSearchControls({
               className="inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-sm font-medium text-zinc-500 transition-colors hover:bg-zinc-200 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-700 dark:hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-zinc-800"
             >
               <XMarkIcon className="h-4 w-4" aria-hidden="true" />
-              Clear
+              <span className="sr-only sm:not-sr-only">Clear</span>
             </button>
           )}
           <button
@@ -204,7 +208,7 @@ export function GroupsSearchControls({
             className="inline-flex h-8 items-center gap-1.5 rounded-md bg-zinc-200 px-3 text-sm font-medium text-zinc-700 transition-colors hover:bg-zinc-300 dark:bg-zinc-700 dark:text-zinc-100 dark:hover:bg-zinc-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-zinc-800"
           >
             <MagnifyingGlassIcon className="h-4 w-4" aria-hidden="true" />
-            Search
+            <span className="sr-only sm:not-sr-only">Search</span>
           </button>
         </div>
       </div>

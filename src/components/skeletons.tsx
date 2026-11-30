@@ -91,11 +91,17 @@ export function TagsSkeleton({ count = 50 }: { count?: number }) {
 /** Group card skeleton with header and thumbnail strip */
 export function GroupCardSkeleton() {
   return (
-    <div className="rounded-xl bg-zinc-100 dark:bg-zinc-800/80 p-4 border border-zinc-200 dark:border-zinc-700/50">
-      <div className="h-6 w-48 bg-zinc-300 dark:bg-zinc-700 rounded animate-pulse mb-4" />
-      <div className="flex gap-2">
+    <div className="rounded-xl bg-zinc-100 dark:bg-zinc-800/80 p-3 sm:p-4 border border-zinc-200 dark:border-zinc-700/50">
+      <div className="mb-3 flex items-start gap-3">
+        <div className="min-w-0 flex-1 space-y-2">
+          <div className="h-5 w-3/5 max-w-xs bg-zinc-300 dark:bg-zinc-700 rounded animate-pulse" />
+          <div className="h-6 w-2/5 max-w-[12rem] bg-zinc-300 dark:bg-zinc-700 rounded-full animate-pulse" />
+        </div>
+        <div className="h-7 w-28 shrink-0 bg-zinc-300 dark:bg-zinc-700 rounded-full animate-pulse" />
+      </div>
+      <div className="flex gap-2 overflow-hidden">
         {Array.from({ length: 5 }).map((_, j) => (
-          <div key={j} className="h-44 w-32 bg-zinc-300 dark:bg-zinc-700 rounded-lg animate-pulse" />
+          <div key={j} className="h-36 w-28 shrink-0 bg-zinc-300 dark:bg-zinc-700 rounded-lg animate-pulse sm:h-44 sm:w-32" />
         ))}
       </div>
     </div>

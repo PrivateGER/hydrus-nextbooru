@@ -4,16 +4,15 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { SourceType } from "@/generated/prisma/client";
 
-import { getCanonicalSourceUrl } from "@/lib/hydrus/url-parser";
 import { Pagination } from "@/components/pagination";
-import { SourceBadge } from "@/components/source-badge";
+import { sourceTypeLabel } from "@/components/source-badge";
+import { GroupListingCard } from "@/components/groups/group-listing-card";
+import { RememberGroupsListing } from "@/components/groups/remember-groups-listing";
 import { PageHeaderSkeleton, FiltersSkeleton, GroupCardSkeleton } from "@/components/skeletons";
 import { GroupsSearchControls } from "@/components/groups-search-controls";
 import { searchGroups, OrderOption } from "@/lib/groups";
 import { parseGroupsPageParams, type GroupsPageRawParams } from "@/lib/groups-page-params";
-import { readerHref } from "@/lib/reader";
-import { buildPostUrl } from "@/lib/post-navigation";
-import { BookOpenIcon } from "@heroicons/react/24/outline";
+import { ArrowPathIcon } from "@heroicons/react/24/outline";
 
 export const metadata: Metadata = {
   title: "Groups - Booru",
@@ -28,9 +27,7 @@ function GroupsPageSkeleton() {
   return (
     <div className="space-y-6" aria-busy="true" aria-label="Loading groups">
       <PageHeaderSkeleton />
-      <div className="flex flex-wrap items-center gap-4">
-        <FiltersSkeleton count={5} />
-      </div>
+      <FiltersSkeleton count={5} />
       <div className="space-y-4">
         {Array.from({ length: 5 }).map((_, i) => (
           <GroupCardSkeleton key={i} />
@@ -50,7 +47,19 @@ const SOURCE_TYPE_COLORS: Record<SourceType, string> = {
   [SourceType.OTHER]: "bg-zinc-200 text-zinc-600 dark:bg-zinc-500/20 dark:text-zinc-400",
 };
 
+const ORDER_OPTIONS: ReadonlyArray<{ value: OrderOption; label: string }> = [
+  { value: "random", label: "Random" },
+  { value: "newest", label: "Newest" },
+  { value: "oldest", label: "Oldest" },
+  { value: "largest", label: "Largest" },
+];
+
+const FOCUS_RING =
+  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-zinc-900";
+
 const PAGE_SIZE = 50;
+
+const formatCount = (n: number) => n.toLocaleString("en-US");
 
 function createRandomSeed(): string {
   return crypto.randomUUID().replace(/-/g, "").slice(0, 8);
@@ -82,10 +91,10 @@ async function GroupsPageContent({ searchParams }: { searchParams: Promise<Group
 
   const seed = parsedSeed;
 
-  // Fetch groups data using the extracted module
   const {
-    groups: groupsWithPosts,
+    groups: families,
     typeCounts,
+    allTypesCount,
     mergedTotal,
     filteredCount,
     totalPages,
@@ -105,20 +114,16 @@ async function GroupsPageContent({ searchParams }: { searchParams: Promise<Group
     order?: OrderOption;
     page?: number;
     newSeed?: boolean;
-    query?: string | null;
-    creator?: string | null;
   }) => {
     const params = new URLSearchParams();
     const newType = overrides.type === null ? undefined : (overrides.type ?? typeFilter);
     const newOrder = overrides.order ?? order;
     const newPage = overrides.page ?? page;
     const newSeed = overrides.newSeed ? createRandomSeed() : seed;
-    const newQuery = overrides.query === null ? "" : (overrides.query ?? query);
-    const newCreator = overrides.creator === null ? "" : (overrides.creator ?? creatorFilter);
 
     if (newType) params.set("type", newType);
-    if (newQuery) params.set("q", newQuery);
-    if (newCreator) params.set("creator", newCreator);
+    if (query) params.set("q", query);
+    if (creatorFilter) params.set("creator", creatorFilter);
     params.set("order", newOrder);
     if (newPage > 1) params.set("page", newPage.toString());
     if (newOrder === "random") params.set("seed", newSeed);
@@ -127,17 +132,24 @@ async function GroupsPageContent({ searchParams }: { searchParams: Promise<Group
     return `/groups${queryString ? `?${queryString}` : ""}`;
   };
 
-  const hasTextFilters = query !== "" || creatorFilter !== "";
-  const isFiltered = Boolean(typeFilter) || hasTextFilters;
+  const isFiltered = Boolean(typeFilter) || query !== "" || creatorFilter !== "";
   const countLabel = isFiltered
-    ? `${filteredCount} matching of ${mergedTotal} total groups`
-    : `${mergedTotal} total groups`;
+    ? `${formatCount(filteredCount)} matching of ${formatCount(mergedTotal)} groups`
+    : `${formatCount(mergedTotal)} groups`;
+
+  const chipClass = (active: boolean, idle: string) =>
+    `inline-flex items-center gap-1 whitespace-nowrap rounded-full px-3 py-1 text-sm transition-colors ${FOCUS_RING} ${
+      active ? "bg-blue-500 text-white" : idle
+    }`;
 
   return (
-    <div className="space-y-6">
-      <div className="flex items-center justify-between">
+    <div className="space-y-4 sm:space-y-6">
+      {/* Lets group pages link back to exactly this listing view. */}
+      <RememberGroupsListing />
+
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
         <h1 className="text-2xl font-bold">Groups</h1>
-        <span className="text-sm text-zinc-500 dark:text-zinc-400">{countLabel}</span>
+        <span className="text-sm text-zinc-500 dark:text-zinc-400" aria-live="polite">{countLabel}</span>
       </div>
 
       <GroupsSearchControls
@@ -146,63 +158,77 @@ async function GroupsPageContent({ searchParams }: { searchParams: Promise<Group
         initialCreator={creatorFilter}
       />
 
-      {/* Filters row */}
-      <div className="flex flex-wrap items-center gap-4">
-        {/* Type filters */}
-        <div className="flex flex-wrap gap-2">
-          <Link
-            href={buildUrl({ type: null, page: 1 })}
-            className={`rounded-full px-3 py-1 text-sm transition-colors ${
-              !typeFilter
-                ? "bg-blue-500 text-white"
-                : "bg-zinc-200 text-zinc-700 hover:bg-zinc-300 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
-            }`}
-          >
-            All
-          </Link>
-          {typeCounts.map(({ sourceType, count }) => (
-            <Link
-              key={sourceType}
-              href={buildUrl({ type: sourceType, page: 1 })}
-              className={`rounded-full px-3 py-1 text-sm transition-colors ${
-                typeFilter === sourceType
-                  ? "bg-blue-500 text-white"
-                  : `${SOURCE_TYPE_COLORS[sourceType]} hover:opacity-80`
-              }`}
-            >
-              {sourceType} ({count})
-            </Link>
-          ))}
-        </div>
-
-        {/* Order selector */}
-        <div className="ml-auto flex items-center gap-2">
-          <span className="text-sm text-zinc-500 dark:text-zinc-400">Sort:</span>
-          <div className="flex gap-1">
-            {(["random", "newest", "oldest", "largest"] as const).map((o) => (
+      <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between md:gap-4">
+        {/* Type chips: one horizontally scrollable row on phones, wrapping on
+            wider screens. Counts are merged families under the current
+            search, so a chip's number is the "matching" count it leads to. */}
+        <nav
+          aria-label="Filter by source"
+          className="-mx-4 min-w-0 overflow-x-auto px-4 [scrollbar-width:none] md:mx-0 md:overflow-visible md:px-0 [&::-webkit-scrollbar]:hidden"
+        >
+          <ul className="flex w-max gap-2 py-0.5 md:w-auto md:flex-wrap">
+            <li>
               <Link
-                key={o}
-                href={buildUrl({ order: o, page: 1, newSeed: o === "random" && order !== "random" })}
-                className={`rounded px-2 py-1 text-sm transition-colors ${
-                  order === o
-                    ? "bg-blue-600 text-white dark:bg-blue-600"
-                    : "bg-zinc-200 text-zinc-600 hover:bg-zinc-300 dark:bg-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-700"
+                href={buildUrl({ type: null, page: 1 })}
+                aria-current={!typeFilter ? "true" : undefined}
+                className={chipClass(
+                  !typeFilter,
+                  "bg-zinc-200 text-zinc-700 hover:bg-zinc-300 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
+                )}
+              >
+                All
+                <span className="tabular-nums opacity-75">{formatCount(allTypesCount)}</span>
+              </Link>
+            </li>
+            {typeCounts.map(({ sourceType, count }) => (
+              <li key={sourceType}>
+                <Link
+                  href={buildUrl({ type: sourceType, page: 1 })}
+                  aria-current={typeFilter === sourceType ? "true" : undefined}
+                  className={chipClass(
+                    typeFilter === sourceType,
+                    `${SOURCE_TYPE_COLORS[sourceType] ?? SOURCE_TYPE_COLORS[SourceType.OTHER]} hover:opacity-80`
+                  )}
+                >
+                  {sourceTypeLabel(sourceType)}
+                  <span className="tabular-nums opacity-75">{formatCount(count)}</span>
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </nav>
+
+        {/* Sort: a compact segmented control + shuffle, one row at 390px. */}
+        <div className="flex shrink-0 items-center gap-2">
+          <span id="groups-sort-label" className="text-sm text-zinc-500 dark:text-zinc-400">Sort</span>
+          <div
+            role="group"
+            aria-labelledby="groups-sort-label"
+            className="inline-flex rounded-lg bg-zinc-200 p-0.5 dark:bg-zinc-800"
+          >
+            {ORDER_OPTIONS.map(({ value, label }) => (
+              <Link
+                key={value}
+                href={buildUrl({ order: value, page: 1, newSeed: value === "random" && order !== "random" })}
+                aria-current={order === value ? "true" : undefined}
+                className={`rounded-md px-2 py-1 text-xs font-medium transition-colors sm:px-2.5 sm:text-sm ${FOCUS_RING} ${
+                  order === value
+                    ? "bg-white text-zinc-900 shadow-sm dark:bg-zinc-600 dark:text-white"
+                    : "text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white"
                 }`}
               >
-                {o.charAt(0).toUpperCase() + o.slice(1)}
+                {label}
               </Link>
             ))}
           </div>
-          {/* Re-roll button for random order */}
           {order === "random" && (
             <Link
               href={buildUrl({ page: 1, newSeed: true })}
-              className="rounded bg-zinc-200 px-2 py-1 text-sm text-zinc-600 hover:bg-zinc-300 hover:text-zinc-900 dark:bg-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-700 dark:hover:text-white transition-colors"
+              className={`rounded-lg bg-zinc-200 p-1.5 text-zinc-600 transition-colors hover:bg-zinc-300 hover:text-zinc-900 dark:bg-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-700 dark:hover:text-white ${FOCUS_RING}`}
               title="Shuffle"
+              aria-label="Shuffle"
             >
-              <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-              </svg>
+              <ArrowPathIcon className="h-4 w-4" aria-hidden="true" />
             </Link>
           )}
         </div>
@@ -212,143 +238,12 @@ async function GroupsPageContent({ searchParams }: { searchParams: Promise<Group
       <Pagination currentPage={page} totalPages={totalPages} />
 
       {/* Groups list */}
-      <div className="space-y-4">
-        {groupsWithPosts.map((mergedGroup) => {
-          const postCount = mergedGroup.postCount;
-          const primaryGroup = mergedGroup.groups[0];
+      <div className="space-y-3 sm:space-y-4">
+        {families.map((family) => (
+          <GroupListingCard key={family.contentHash} group={family} />
+        ))}
 
-          return (
-            <div
-              key={mergedGroup.contentHash}
-              className="group/card rounded-xl bg-white p-4 transition-all duration-200 hover:bg-zinc-50 hover:shadow-lg hover:shadow-black/10 border border-zinc-200 hover:border-zinc-300 dark:bg-zinc-800/80 dark:hover:bg-zinc-800 dark:hover:shadow-black/20 dark:border-zinc-700/50 dark:hover:border-zinc-600/50"
-            >
-              {/* Header with sources and post count */}
-              <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-3">
-                  {/* Show all source types for merged groups */}
-                  {mergedGroup.groups.map((g) => {
-                    const canonicalUrl = getCanonicalSourceUrl(g.sourceType, g.sourceId);
-                    const isTitleGroup = g.sourceType === SourceType.TITLE && g.title;
-                    const displayTitle = g.translatedTitle || g.title;
-                    return (
-                      <div key={g.id} className="flex items-center gap-2">
-                        <Link
-                          href={`/groups/${g.id}`}
-                          className="flex items-center gap-2 rounded-lg px-2 py-1 -mx-2 -my-1 transition-colors hover:bg-zinc-100 dark:hover:bg-zinc-700/50"
-                        >
-                          <SourceBadge sourceType={g.sourceType} />
-                          {isTitleGroup ? (
-                            <span className="text-sm font-medium text-zinc-700 dark:text-zinc-200 max-w-xs truncate" title={displayTitle!}>
-                              {displayTitle}
-                            </span>
-                          ) : g.sourceType !== SourceType.TITLE && (
-                            <span className="font-mono text-sm text-zinc-500 dark:text-zinc-400">
-                              {g.sourceId}
-                            </span>
-                          )}
-                        </Link>
-                        {canonicalUrl && (
-                          <a
-                            href={canonicalUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="rounded-md p-1 text-zinc-400 transition-colors hover:bg-zinc-200 hover:text-blue-600 dark:text-zinc-500 dark:hover:bg-zinc-700 dark:hover:text-blue-400"
-                            title="View source"
-                          >
-                            <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
-                            </svg>
-                          </a>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-                {/* Read button, post count and creators */}
-                <div className="flex items-center gap-3">
-                  {postCount > 1 && (
-                    <Link
-                      href={readerHref(primaryGroup.id, 1)}
-                      // The reader route loads every member of its group; up to
-                      // 50 of these links render per page, so viewport prefetch
-                      // would fan out that many all-member queries unclicked.
-                      prefetch={false}
-                      className="inline-flex items-center gap-1.5 rounded-full bg-blue-500/10 px-3 py-1 text-sm font-medium text-blue-600 transition-colors hover:bg-blue-500/20 dark:text-blue-400"
-                      title="Open in reader"
-                    >
-                      <BookOpenIcon className="h-4 w-4" />
-                      Read
-                    </Link>
-                  )}
-                  <span className="inline-flex items-center gap-1.5 rounded-full bg-zinc-200 px-3 py-1 text-sm font-medium text-zinc-700 dark:bg-zinc-700/80 dark:text-zinc-300">
-                    <svg className="h-4 w-4 text-zinc-400 dark:text-zinc-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
-                    </svg>
-                    {postCount}
-                  </span>
-                  {mergedGroup.creators.length > 0 && (
-                    <span className="inline-flex items-center gap-1.5 text-sm text-zinc-500 dark:text-zinc-400">
-                      <svg className="h-4 w-4 text-zinc-400 dark:text-zinc-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
-                      </svg>
-                      {mergedGroup.creators.map((creator, i) => (
-                        <span key={creator}>
-                          <Link
-                            href={`/search?tags=${encodeURIComponent(creator)}`}
-                            className="hover:text-zinc-800 dark:hover:text-zinc-200 transition-colors"
-                          >
-                            {creator}
-                          </Link>
-                          {i < mergedGroup.creators.length - 1 && ", "}
-                        </span>
-                      ))}
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              {/* Post thumbnails - horizontal filmstrip */}
-              <div className="flex gap-2 overflow-x-auto pb-2 snap-x scrollbar-thin scrollbar-thumb-zinc-300 dark:scrollbar-thumb-zinc-600 scrollbar-track-transparent">
-                {mergedGroup.posts.map((pg, index) => (
-                  <Link
-                    key={pg.post.hash}
-                    // ?in= pins the post page's arrows to this card's group,
-                    // so navigation follows the sequence the user clicked from.
-                    href={buildPostUrl(pg.post.hash, primaryGroup.id)}
-                    className="relative shrink-0 overflow-hidden rounded-lg bg-zinc-200 dark:bg-zinc-700 snap-start transition-all duration-200 hover:scale-[1.03] hover:ring-2 hover:ring-blue-500 hover:shadow-md hover:shadow-black/20 dark:hover:shadow-black/30"
-                  >
-                    <img
-                      src={`/api/thumbnails/${pg.post.hash}.webp`}
-                      alt=""
-                      loading="lazy"
-                      className="h-44 w-auto object-cover"
-                      style={
-                        pg.post.width && pg.post.height
-                          ? { aspectRatio: `${pg.post.width} / ${pg.post.height}` }
-                          : { aspectRatio: "1" }
-                      }
-                    />
-                    {/* Position badge */}
-                    <span className="absolute bottom-1.5 right-1.5 rounded-md bg-black/60 dark:bg-black/75 px-2 py-0.5 text-xs font-semibold text-white backdrop-blur-sm">
-                      {pg.position ?? index + 1}
-                    </span>
-                  </Link>
-                ))}
-                {postCount > 10 && (
-                  <Link
-                    href={`/groups/${primaryGroup.id}`}
-                    className="flex h-44 w-28 shrink-0 flex-col items-center justify-center gap-1 rounded-lg bg-zinc-200 text-zinc-500 dark:bg-zinc-700/80 dark:text-zinc-400 transition-all duration-200 hover:bg-zinc-300 hover:text-zinc-700 dark:hover:bg-zinc-600 dark:hover:text-zinc-200"
-                  >
-                    <span className="text-2xl font-bold">+{postCount - 10}</span>
-                    <span className="text-xs">more</span>
-                  </Link>
-                )}
-              </div>
-            </div>
-          );
-        })}
-
-        {groupsWithPosts.length === 0 && (
+        {families.length === 0 && (
           <div className="rounded-lg bg-white border border-zinc-200 p-8 text-center text-zinc-500 dark:bg-zinc-800 dark:border-transparent dark:text-zinc-400">
             No groups found
           </div>
@@ -367,7 +262,7 @@ async function GroupsPageContent({ searchParams }: { searchParams: Promise<Group
  * When the selected order is "random" and no `seed` is supplied, redirects to a URL that
  * includes a generated seed so random ordering remains stable across pagination.
  *
- * @param searchParams - A promise resolving to query parameters `{ type?, page?, order?, seed? }`
+ * @param searchParams - A promise resolving to query parameters `{ type?, page?, order?, seed?, q?, creator? }`
  *   where `type` filters by source type, `page` selects the pagination page, `order` selects
  *   the sort mode (`"random" | "newest" | "oldest" | "largest"`), and `seed` stabilizes random order.
  * @returns A React element containing the groups listing UI.
