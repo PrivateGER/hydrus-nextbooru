@@ -241,6 +241,134 @@ describe('Groups Module (Integration)', () => {
       });
     });
 
+    describe('family hydration and type counts', () => {
+      /** Groups sharing the same posts form one family (same memberHash). */
+      async function linkPosts(prisma: ReturnType<typeof getTestPrisma>, groupId: number, postIds: number[]) {
+        for (const [position, postId] of postIds.entries()) {
+          await prisma.postGroup.create({ data: { postId, groupId, position } });
+        }
+      }
+
+      async function seedFamilies(prisma: ReturnType<typeof getTestPrisma>) {
+        // Family A: a Pixiv work plus the collection derived from its title tag.
+        const a = [await createPost(prisma), await createPost(prisma)].map((p) => p.id);
+        const pixivA = await createGroup(prisma, SourceType.PIXIV, '48261');
+        const titleA = await createGroup(prisma, SourceType.TITLE, 'title-hash-a', 'In-class quiz');
+        await linkPosts(prisma, pixivA.id, a);
+        await linkPosts(prisma, titleA.id, a);
+
+        // Family B: one reused image pair in several collections + a Twitter post.
+        const b = [await createPost(prisma), await createPost(prisma)].map((p) => p.id);
+        const titleB: number[] = [];
+        for (let i = 0; i < 4; i++) {
+          const g = await createGroup(prisma, SourceType.TITLE, `title-hash-b${i}`, `Promo ${i}`);
+          await linkPosts(prisma, g.id, b);
+          titleB.push(g.id);
+        }
+        const twitterB = await createGroup(prisma, SourceType.TWITTER, '999');
+        await linkPosts(prisma, twitterB.id, b);
+
+        // Family C: a plain Pixiv work, and a second Pixiv id mirroring the same posts.
+        const c = [await createPost(prisma), await createPost(prisma)].map((p) => p.id);
+        const pixivC = await createGroup(prisma, SourceType.PIXIV, '777');
+        const pixivC2 = await createGroup(prisma, SourceType.PIXIV, '778');
+        await linkPosts(prisma, pixivC.id, c);
+        await linkPosts(prisma, pixivC2.id, c);
+
+        return { pixivA, titleA, titleB, twitterB, pixivC, pixivC2 };
+      }
+
+      it('hydrates the whole family when a type filter selected it, primary first', async () => {
+        const prisma = getTestPrisma();
+        const { pixivA, titleA } = await seedFamilies(prisma);
+
+        for (const order of ['oldest', 'random'] as const) {
+          const result = await searchGroups({ typeFilter: SourceType.PIXIV, order, seed: 's' }, prisma);
+          const card = result.groups.find((g) => g.groups.some((m) => m.id === pixivA.id));
+
+          expect(card, order).toBeDefined();
+          expect(card!.groups.map((m) => m.id)).toEqual([pixivA.id, titleA.id]);
+          expect(card!.groups[1].title).toBe('In-class quiz');
+          expect(card!.posts.every((p) => p.groupId === pixivA.id)).toBe(true);
+        }
+      });
+
+      it('keeps every sibling title of a family filtered to TITLE (one card, not one per title)', async () => {
+        const prisma = getTestPrisma();
+        const { titleB, twitterB } = await seedFamilies(prisma);
+
+        const result = await searchGroups({ typeFilter: SourceType.TITLE, order: 'newest' }, prisma);
+        const card = result.groups.find((g) => g.groups.some((m) => m.id === twitterB.id));
+
+        expect(card).toBeDefined();
+        // Twitter is the primary (non-TITLE) group; all four collections stay attached.
+        expect(card!.groups[0].id).toBe(twitterB.id);
+        expect(card!.groups.slice(1).map((m) => m.id)).toEqual(titleB);
+      });
+
+      it('matches a text query against any family member, even under another type filter', async () => {
+        const prisma = getTestPrisma();
+        const { pixivA } = await seedFamilies(prisma);
+
+        const result = await searchGroups({ typeFilter: SourceType.PIXIV, query: 'class quiz', order: 'oldest' }, prisma);
+
+        expect(result.groups.map((g) => g.groups[0].id)).toEqual([pixivA.id]);
+        expect(result.filteredCount).toBe(1);
+        expect(result.typeCounts.find((t) => t.sourceType === SourceType.PIXIV)?.count).toBe(1);
+      });
+
+      it.each([
+        { label: 'unfiltered', query: undefined },
+        { label: 'with a text query', query: 'quiz' },
+      ])('gives each type chip the family count its filter then shows ($label)', async ({ query }) => {
+        const prisma = getTestPrisma();
+        await seedFamilies(prisma);
+
+        const unfiltered = await searchGroups({ query, order: 'oldest' }, prisma);
+        expect(unfiltered.typeCounts.length).toBeGreaterThan(0);
+        expect(unfiltered.allTypesCount).toBe(unfiltered.filteredCount);
+
+        for (const { sourceType, count } of unfiltered.typeCounts) {
+          for (const order of ['oldest', 'random'] as const) {
+            const filtered = await searchGroups({ typeFilter: sourceType, query, order, seed: 'chip' }, prisma);
+            expect(filtered.filteredCount, `${sourceType}/${order}`).toBe(count);
+            expect(filtered.groups, `${sourceType}/${order}`).toHaveLength(count);
+          }
+        }
+      });
+
+      it('counts merged families per type, not raw groups', async () => {
+        const prisma = getTestPrisma();
+        await seedFamilies(prisma);
+
+        const result = await searchGroups({ order: 'oldest' }, prisma);
+        const counts = Object.fromEntries(result.typeCounts.map((t) => [t.sourceType, t.count]));
+
+        // PIXIV: families A and C (C has two Pixiv groups) -> 2, not 3.
+        // TITLE: families A and B (B has four collections) -> 2, not 5.
+        expect(counts).toEqual({ PIXIV: 2, TITLE: 2, TWITTER: 1 });
+        expect(result.allTypesCount).toBe(3);
+        expect(result.mergedTotal).toBe(3);
+        expect(result.filteredCount).toBe(3);
+        expect(result.totalGroups).toBe(9);
+        expect(await getGroupTypeCounts(prisma)).toEqual(result.typeCounts);
+      });
+
+      it('stays within the query budget for a filtered random page', async () => {
+        const prisma = getTestPrisma();
+        await seedFamilies(prisma);
+        const { prisma: countedPrisma, getRawQueryCount } = withRawQueryCounter(prisma);
+
+        const result = await searchGroups({ typeFilter: SourceType.PIXIV, query: 'quiz', order: 'random', seed: 'x' }, countedPrisma);
+
+        expect(result.groups).toHaveLength(1);
+        // Resolver (text half) + stats + page hashes + wrap + family
+        // hydration + previews + artist tags. The old separate merged-count
+        // query is folded into the stats statement.
+        expect(getRawQueryCount()).toBeLessThanOrEqual(7);
+      });
+    });
+
     describe('search filtering', () => {
       it('should search source IDs case-insensitively', async () => {
         const prisma = getTestPrisma();
@@ -495,14 +623,17 @@ describe('Groups Module (Integration)', () => {
           await createPostInGroup(prisma, group, 1);
         }
 
-        const result1 = await searchGroups({ order: 'random', seed: 'seed-a' }, prisma);
-        const result2 = await searchGroups({ order: 'random', seed: 'seed-b' }, prisma);
+        // Random order rotates the hash-sorted list at a seed-derived cursor,
+        // so two particular seeds can land in the same gap (~1 in 10 here,
+        // depending on the post ids earlier tests consumed). Across several
+        // seeds the orderings must differ.
+        const orderings = new Set<string>();
+        for (const seed of ['seed-a', 'seed-b', 'seed-c', 'seed-d', 'seed-e', 'seed-f']) {
+          const result = await searchGroups({ order: 'random', seed }, prisma);
+          orderings.add(result.groups.map(g => g.contentHash).join(','));
+        }
 
-        const ids1 = result1.groups.map(g => g.contentHash);
-        const ids2 = result2.groups.map(g => g.contentHash);
-
-        // With 10 items, different seeds should produce different orderings
-        expect(ids1).not.toEqual(ids2);
+        expect(orderings.size).toBeGreaterThan(1);
       });
 
       it('should not compute a per-row MD5 expression for random ordering', async () => {
