@@ -1,4 +1,5 @@
 import { SourceType } from "@/generated/prisma/enums";
+import { groupPageHref } from "@/lib/group-page";
 
 /**
  * Pure helpers deciding which group the post page's prev/next navigation
@@ -11,7 +12,8 @@ import { SourceType } from "@/generated/prisma/enums";
 interface NavigationGroupShape {
   id: number;
   sourceType: SourceType;
-  posts: Array<{ post: { hash: string } }>;
+  /** Number of posts in the group. */
+  memberCount: number;
   /** Ids of order-identical groups this one absorbed during filmstrip dedupe. */
   duplicateGroupIds?: number[];
 }
@@ -35,7 +37,7 @@ export function selectNavigationGroup<G extends NavigationGroupShape>(
   groups: G[],
   requestedGroupId?: number
 ): G | undefined {
-  const candidates = groups.filter((g) => g.posts.length > 1);
+  const candidates = groups.filter((g) => g.memberCount > 1);
   if (candidates.length === 0) return undefined;
 
   if (requestedGroupId !== undefined) {
@@ -49,8 +51,8 @@ export function selectNavigationGroup<G extends NavigationGroupShape>(
     const bestIsTitle = best.sourceType === SourceType.TITLE;
     const gIsTitle = g.sourceType === SourceType.TITLE;
     if (bestIsTitle !== gIsTitle) return bestIsTitle ? g : best;
-    if (g.posts.length !== best.posts.length) {
-      return g.posts.length > best.posts.length ? g : best;
+    if (g.memberCount !== best.memberCount) {
+      return g.memberCount > best.memberCount ? g : best;
     }
     return g.id < best.id ? g : best;
   });
@@ -214,4 +216,32 @@ export function galleryContextBackUrl(context: GalleryContext): string {
   if (context.sort === "random" && context.seed) params.set("seed", context.seed);
   const query = params.toString();
   return query ? `/?${query}` : "/";
+}
+
+export interface PostBackLink {
+  href: string;
+  label: string;
+}
+
+/**
+ * The post page's bottom "back" link, matching whatever context the arrows
+ * follow: a search listing returns to its results, a gallery listing to the
+ * same gallery page/sort/seed, and a group (arrows walking a group with no
+ * listing context) to the paginated group page holding the current post.
+ * With no context at all it falls back to the plain gallery.
+ */
+export function postBackLink({
+  search,
+  gallery,
+  navGroup,
+}: {
+  search?: SearchContext;
+  gallery?: GalleryContext;
+  /** The navigation group and the current post's 1-based ordinal in it. */
+  navGroup?: { id: number; ordinal: number };
+}): PostBackLink {
+  if (search) return { href: searchContextBackUrl(search), label: "Back to results" };
+  if (gallery) return { href: galleryContextBackUrl(gallery), label: "Back to gallery" };
+  if (navGroup) return { href: groupPageHref(navGroup.id, navGroup.ordinal), label: "Back to group" };
+  return { href: "/", label: "Back to gallery" };
 }

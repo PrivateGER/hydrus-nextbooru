@@ -7,9 +7,9 @@ import { TagSidebar } from "@/components/tag-sidebar";
 import { MediaViewer } from "@/components/media-viewer";
 import { FileDetails } from "@/components/post/file-details";
 import { KeyboardNavigation } from "@/components/post/keyboard-navigation";
-import { getCanonicalSourceUrl, getDisplaySources } from "@/lib/hydrus/url-parser";
+import { getDisplaySources } from "@/lib/hydrus/url-parser";
 import { SourceLink } from "@/components/source-link";
-import { SourceBadge } from "@/components/source-badge";
+import { sourceTypeLabel } from "@/components/source-badge";
 import { TagCategory } from "@/generated/prisma/enums";
 import { isValidCreatorName } from "@/lib/groups";
 import { NoteCard } from "@/components/note-card";
@@ -17,22 +17,23 @@ import { TranslateImageButton } from "@/components/translate-image-button";
 import { RelatedPosts, RelatedPostsSkeleton } from "@/components/post/related-posts";
 import { RecordView } from "@/components/post/record-view";
 import { GroupFilmstrip } from "@/components/post/group-filmstrip";
-import { dedupeFilmstripGroups, windowFilmstrip } from "@/lib/filmstrip-groups";
+import { GroupNavStatus } from "@/components/post/group-nav-status";
+import { GroupStripHeader } from "@/components/post/group-strip-header";
+import { dedupeFilmstripGroups, filmstripRange, selectStrips } from "@/lib/filmstrip-groups";
+import { getGroupMemberWindows, getPostGroupMemberships } from "@/lib/post-groups";
 import {
   selectNavigationGroup,
   buildPostUrl,
   parseGroupIdParam,
   parseSearchContext,
   buildSearchPostUrl,
-  searchContextBackUrl,
   parseGalleryContext,
   buildGalleryPostUrl,
-  galleryContextBackUrl,
+  postBackLink,
 } from "@/lib/post-navigation";
 import { findSearchNeighbors, findGalleryNeighbors } from "@/lib/search";
 import { findRotationNeighbors } from "@/lib/random-order";
-import { readerHref } from "@/lib/reader";
-import { BookOpenIcon } from "@heroicons/react/24/outline";
+import { ChevronDownIcon } from "@heroicons/react/24/outline";
 
 interface PostPageProps {
   params: Promise<{ hash: string }>;
@@ -62,7 +63,7 @@ export async function generateMetadata({ params }: PostPageProps): Promise<Metad
   const artists = post.tags.filter(t => t.tag.category === "ARTIST").map(t => t.tag.name);
   const characters = post.tags.filter(t => t.tag.category === "CHARACTER").map(t => t.tag.name);
   const copyrights = post.tags.filter(t => t.tag.category === "COPYRIGHT").map(t => t.tag.name);
-  const groupTitle = post.groups[0]?.group.title;
+  const groupTitle = post.groups.find((pg) => pg.group.title)?.group.title;
   const titleArtists = artists.filter(isValidCreatorName).slice(0, 2);
 
   // Build title: prefer group title, then artist, then hash
@@ -108,30 +109,13 @@ const getPost = cache(async (hash: string) => {
         include: { translation: true },
         orderBy: { name: "asc" },
       },
+      // Group rows only (no members): a post can sit in 100+ groups with
+      // hundreds of members each. Strips load bounded member windows
+      // separately (see getGroupMemberWindows).
       groups: {
         include: {
           group: {
-            include: {
-              translation: true,
-              posts: {
-                include: {
-                  post: {
-                    select: {
-                      id: true,
-                      hash: true,
-                      width: true,
-                      height: true,
-                      blurhash: true,
-                      mimeType: true,
-                    },
-                  },
-                },
-                // postId breaks position ties (position defaults to 0), so
-                // reading order is stable across renders and matches the
-                // group page and reader.
-                orderBy: [{ position: "asc" }, { postId: "asc" }],
-              },
-            },
+            include: { translation: true },
           },
         },
         // Stable group order so filmstrips don't reshuffle between posts.
@@ -175,7 +159,12 @@ export default async function PostPage({ params, searchParams }: PostPageProps) 
     notFound();
   }
 
-  const post = await getPost(hash.toLowerCase());
+  // Group membership summaries (size, this post's ordinal, ordered-member
+  // fingerprint) for every group the post is in, fetched alongside the post.
+  const [post, membershipRows] = await Promise.all([
+    getPost(hash.toLowerCase()),
+    getPostGroupMemberships(hash.toLowerCase()),
+  ]);
 
   if (!post) {
     notFound();
@@ -183,13 +172,23 @@ export default async function PostPage({ params, searchParams }: PostPageProps) 
 
   const tags = post.tags.map((pt) => pt.tag);
 
-  // Get group info for related images. Groups holding the same posts (e.g. a
-  // Pixiv work and its synthetic TITLE collection) collapse to one filmstrip.
+  const memberships = new Map(membershipRows.map((m) => [m.groupId, m]));
+
+  // Groups holding the same posts in the same order (e.g. a Pixiv work and
+  // its synthetic TITLE collection, or 95 title collections of one reused
+  // image) collapse to one strip that keeps one title and counts the rest.
   const groups = dedupeFilmstripGroups(
-    post.groups.map((pg) => ({
-      ...pg.group,
-      currentPosition: pg.position,
-    }))
+    post.groups.flatMap((pg) => {
+      const membership = memberships.get(pg.groupId);
+      if (!membership) return [];
+      return [{
+        ...pg.group,
+        memberCount: membership.memberCount,
+        ordinal: membership.ordinal,
+        sequenceKey: membership.sequenceKey,
+        currentPosition: pg.position,
+      }];
+    })
   );
 
   // Prev/next follow ONE deterministic context, carried on every navigation
@@ -205,48 +204,61 @@ export default async function PostPage({ params, searchParams }: PostPageProps) 
     : parseGalleryContext(ctxParam, sortParam, seedParam, pageParam);
   const hasListingContext = Boolean(searchContext || galleryContext);
   const navGroup = selectNavigationGroup(groups, parseGroupIdParam(inParam));
+  const groupNav = !hasListingContext ? navGroup : undefined;
+
+  // The navigation group's strip plus a few others render with thumbnails;
+  // the rest collapse into compact rows. Only expanded strips load members,
+  // each a bounded window around this post — the nav group's window always
+  // holds its prev/next neighbours.
+  const { expanded, collapsed } = selectStrips(groups, navGroup?.id);
+
+  const [windows, listingNeighbors] = await Promise.all([
+    getGroupMemberWindows(
+      expanded.map((g) => ({ groupId: g.id, ...filmstripRange(g.ordinal, g.memberCount) }))
+    ),
+    searchContext
+      ? findSearchNeighbors({ id: post.id, importedAt: post.importedAt }, searchContext.tags)
+      : galleryContext
+        ? galleryContext.sort === "random"
+          ? findRotationNeighbors(post.hash, galleryContext.seed!)
+          : findGalleryNeighbors({ id: post.id, importedAt: post.importedAt }, galleryContext.sort)
+        : undefined,
+  ]);
 
   let prevUrl: string | undefined;
   let nextUrl: string | undefined;
   let currentPosition: number | undefined;
   let totalCount: number | undefined;
 
-  if (searchContext) {
-    const neighbors = await findSearchNeighbors(
-      { id: post.id, importedAt: post.importedAt },
-      searchContext.tags
-    );
-    if (neighbors.prevHash) {
-      prevUrl = buildSearchPostUrl(neighbors.prevHash, searchContext);
+  if (searchContext && listingNeighbors) {
+    if (listingNeighbors.prevHash) {
+      prevUrl = buildSearchPostUrl(listingNeighbors.prevHash, searchContext);
     }
-    if (neighbors.nextHash) {
-      nextUrl = buildSearchPostUrl(neighbors.nextHash, searchContext);
+    if (listingNeighbors.nextHash) {
+      nextUrl = buildSearchPostUrl(listingNeighbors.nextHash, searchContext);
     }
-  } else if (galleryContext) {
-    const neighbors =
-      galleryContext.sort === "random"
-        ? await findRotationNeighbors(post.hash, galleryContext.seed!)
-        : await findGalleryNeighbors(
-            { id: post.id, importedAt: post.importedAt },
-            galleryContext.sort
-          );
-    if (neighbors.prevHash) {
-      prevUrl = buildGalleryPostUrl(neighbors.prevHash, galleryContext);
+  } else if (galleryContext && listingNeighbors) {
+    if (listingNeighbors.prevHash) {
+      prevUrl = buildGalleryPostUrl(listingNeighbors.prevHash, galleryContext);
     }
-    if (neighbors.nextHash) {
-      nextUrl = buildGalleryPostUrl(neighbors.nextHash, galleryContext);
+    if (listingNeighbors.nextHash) {
+      nextUrl = buildGalleryPostUrl(listingNeighbors.nextHash, galleryContext);
     }
-  } else if (navGroup) {
-    const currentIndex = navGroup.posts.findIndex((pg) => pg.post.hash === post.hash);
-    currentPosition = currentIndex + 1; // 1-based position
-    totalCount = navGroup.posts.length;
-    if (currentIndex > 0) {
-      prevUrl = buildPostUrl(navGroup.posts[currentIndex - 1].post.hash, navGroup.id);
-    }
-    if (currentIndex < navGroup.posts.length - 1) {
-      nextUrl = buildPostUrl(navGroup.posts[currentIndex + 1].post.hash, navGroup.id);
-    }
+  } else if (groupNav) {
+    const members = windows.get(groupNav.id) ?? [];
+    currentPosition = groupNav.ordinal;
+    totalCount = groupNav.memberCount;
+    const prev = members.find((m) => m.ordinal === groupNav.ordinal - 1);
+    const next = members.find((m) => m.ordinal === groupNav.ordinal + 1);
+    if (prev) prevUrl = buildPostUrl(prev.post.hash, groupNav.id);
+    if (next) nextUrl = buildPostUrl(next.post.hash, groupNav.id);
   }
+
+  const backLink = postBackLink({
+    search: searchContext,
+    gallery: galleryContext,
+    navGroup: groupNav && { id: groupNav.id, ordinal: groupNav.ordinal },
+  });
 
   // Build download filename: artist_character_hash_pagenum.ext
   const sanitize = (str: string) =>
@@ -266,7 +278,7 @@ export default async function PostPage({ params, searchParams }: PostPageProps) 
   const characterTag = tags.find((t) => t.category === TagCategory.CHARACTER)?.name;
 
   // Get page number from first group (if in a multi-post group)
-  const pageNum = groups.find((g) => g.posts.length > 1)?.currentPosition;
+  const pageNum = groups.find((g) => g.memberCount > 1)?.currentPosition;
 
   const downloadFilename = [
     artistTag && sanitize(artistTag),
@@ -382,77 +394,61 @@ export default async function PostPage({ params, searchParams }: PostPageProps) 
           favorited={post.favorite !== null}
         />
 
-        {/* Related images from groups - horizontal filmstrip */}
-        {groups.map((group) => {
-          if (group.posts.length <= 1) return null;
-
-          const sourceUrl = getCanonicalSourceUrl(group.sourceType, group.sourceId);
-          const ordinalInGroup = group.posts.findIndex((pg) => pg.post.hash === post.hash) + 1;
-          const isActiveNav = !hasListingContext && navGroup?.id === group.id;
-          const filmstrip = windowFilmstrip(group.posts, post.hash);
-
-          return (
-            <div key={group.id} className="rounded-lg bg-white border border-zinc-200 dark:bg-zinc-800 dark:border-transparent p-4">
-              <div className="mb-3 flex items-center gap-2">
-                <Link href={`/groups/${group.id}`} className="hover:opacity-80 transition-opacity">
-                  <SourceBadge sourceType={group.sourceType} />
-                </Link>
-                {sourceUrl ? (
-                  <a
-                    href={sourceUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-sm text-blue-600 hover:underline dark:text-blue-400"
-                  >
-                    View source
-                  </a>
-                ) : group.sourceType === "TITLE" ? (
-                  <Link
-                    href={`/groups/${group.id}`}
-                    className="text-sm text-zinc-700 truncate max-w-xs hover:text-zinc-900 dark:text-zinc-300 dark:hover:text-white transition-colors"
-                    title={group.translation?.translatedContent || group.title || group.sourceId}
-                  >
-                    {group.translation?.translatedContent || group.title || group.sourceId}
-                  </Link>
-                ) : null}
-                {group.collection?.title && (
-                  <Link
-                    href={`/groups/${group.collection.groupId}`}
-                    className="text-sm text-zinc-700 truncate max-w-xs hover:text-zinc-900 dark:text-zinc-300 dark:hover:text-white transition-colors"
-                    title={group.collection.title}
-                  >
-                    {group.collection.title}
-                  </Link>
-                )}
-                <Link
-                  href={`/groups/${group.id}`}
-                  className="text-sm text-zinc-400 hover:text-zinc-700 dark:text-zinc-500 dark:hover:text-zinc-300 transition-colors"
+        {/* Groups this post belongs to: horizontal filmstrips, then the rest
+            behind a disclosure */}
+        {(expanded.length > 0 || collapsed.length > 0) && (
+          <section aria-label="Groups" className="space-y-4">
+            {expanded.map((group) => {
+              const isActiveNav = groupNav?.id === group.id;
+              const { offset } = filmstripRange(group.ordinal, group.memberCount);
+              return (
+                <div
+                  key={group.id}
+                  className="rounded-lg bg-white border border-zinc-200 dark:bg-zinc-800 dark:border-transparent p-4"
                 >
-                  {group.posts.length} images
-                </Link>
-                <Link
-                  href={readerHref(group.id, Math.max(ordinalInGroup, 1))}
-                  // Reader routes load every group member; don't prefetch on view.
-                  prefetch={false}
-                  className="ml-auto inline-flex items-center gap-1.5 rounded-lg bg-blue-500/10 px-3 py-1.5 text-sm font-medium text-blue-600 transition-colors hover:bg-blue-500/20 dark:text-blue-400"
-                  title="Open this group in the reader from the current image"
-                >
-                  <BookOpenIcon className="h-4 w-4" />
-                  Read
-                </Link>
-              </div>
-              <GroupFilmstrip
-                posts={filmstrip.posts}
-                offset={filmstrip.offset}
-                total={filmstrip.total}
-                currentHash={post.hash}
-                groupId={group.id}
-                isActiveNav={isActiveNav}
-                switchNavUrl={isActiveNav ? undefined : buildPostUrl(post.hash, group.id)}
-              />
-            </div>
-          );
-        })}
+                  <GroupStripHeader group={group} memberCount={group.memberCount} ordinal={group.ordinal} />
+                  <GroupFilmstrip
+                    posts={windows.get(group.id) ?? []}
+                    offset={offset}
+                    total={group.memberCount}
+                    currentHash={post.hash}
+                    groupId={group.id}
+                    isActiveNav={isActiveNav}
+                    switchNavUrl={isActiveNav ? undefined : buildPostUrl(post.hash, group.id)}
+                    label={group.displayTitle.title ?? `${sourceTypeLabel(group.sourceType)} #${group.sourceId}`}
+                  />
+                </div>
+              );
+            })}
+
+            {collapsed.length > 0 && (
+              <details className="group/more rounded-lg bg-white border border-zinc-200 dark:bg-zinc-800 dark:border-transparent">
+                <summary className="flex cursor-pointer list-none items-center gap-2 rounded-lg px-4 py-3 text-sm font-medium text-zinc-700 transition-colors hover:bg-zinc-50 dark:text-zinc-300 dark:hover:bg-zinc-700/40 [&::-webkit-details-marker]:hidden">
+                  <ChevronDownIcon className="h-4 w-4 shrink-0 transition-transform group-open/more:rotate-180" aria-hidden="true" />
+                  <span className="group-open/more:hidden">
+                    Show {collapsed.length} more {collapsed.length === 1 ? "group" : "groups"}
+                  </span>
+                  <span className="hidden group-open/more:inline">
+                    Hide {collapsed.length} more {collapsed.length === 1 ? "group" : "groups"}
+                  </span>
+                </summary>
+                <ul className="divide-y divide-zinc-200 border-t border-zinc-200 dark:divide-zinc-700 dark:border-zinc-700">
+                  {collapsed.map((group) => (
+                    <li key={group.id} className="p-4">
+                      <GroupStripHeader group={group} memberCount={group.memberCount} ordinal={group.ordinal} />
+                      <GroupNavStatus
+                        ordinal={group.ordinal}
+                        total={group.memberCount}
+                        isActiveNav={groupNav?.id === group.id}
+                        switchNavUrl={buildPostUrl(post.hash, group.id)}
+                      />
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+          </section>
+        )}
 
         {/* Related posts based on tags and embeddings */}
         <Suspense fallback={<RelatedPostsSkeleton />}>
@@ -461,21 +457,9 @@ export default async function PostPage({ params, searchParams }: PostPageProps) 
 
         {/* Navigation */}
         <div className="flex items-center justify-between text-sm">
-          {searchContext ? (
-            <Link
-              href={searchContextBackUrl(searchContext)}
-              className="text-blue-600 hover:underline dark:text-blue-400"
-            >
-              &larr; Back to results
-            </Link>
-          ) : (
-            <Link
-              href={galleryContext ? galleryContextBackUrl(galleryContext) : "/"}
-              className="text-blue-600 hover:underline dark:text-blue-400"
-            >
-              &larr; Back to gallery
-            </Link>
-          )}
+          <Link href={backLink.href} className="text-blue-600 hover:underline dark:text-blue-400">
+            &larr; {backLink.label}
+          </Link>
           <div className="flex items-center gap-4 text-zinc-400 dark:text-zinc-500">
             {prevUrl && (
               <Link href={prevUrl} className="hover:text-zinc-700 dark:hover:text-zinc-300">

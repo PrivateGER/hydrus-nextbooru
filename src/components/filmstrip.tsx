@@ -14,6 +14,8 @@ interface FilmstripProps {
   showButtons?: boolean;
   /** Scroll amount per click in pixels (default: 300) */
   scrollAmount?: number;
+  /** Accessible name for the scrollable strip (exposed as a labelled group). */
+  label?: string;
 }
 
 /**
@@ -27,6 +29,7 @@ export function Filmstrip({
   className = "",
   showButtons = true,
   scrollAmount = 300,
+  label,
 }: FilmstripProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [canScrollLeft, setCanScrollLeft] = useState(false);
@@ -121,6 +124,8 @@ export function Filmstrip({
       {/* Scrollable content */}
       <div
         ref={scrollRef}
+        role={label ? "group" : undefined}
+        aria-label={label}
         className={`flex gap-3 overflow-x-auto pb-2 snap-x scroll-smooth ${className}`}
       >
         {children}

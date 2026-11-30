@@ -12,20 +12,15 @@ import {
   galleryContextQuery,
   buildGalleryPostUrl,
   galleryContextBackUrl,
+  postBackLink,
 } from "./post-navigation";
 
 function group(
   id: number,
   sourceType: SourceType,
   memberCount: number
-): { id: number; sourceType: SourceType; posts: Array<{ post: { hash: string } }> } {
-  return {
-    id,
-    sourceType,
-    posts: Array.from({ length: memberCount }, (_, i) => ({
-      post: { hash: `hash-${id}-${i}` },
-    })),
-  };
+): { id: number; sourceType: SourceType; memberCount: number } {
+  return { id, sourceType, memberCount };
 }
 
 describe("selectNavigationGroup", () => {
@@ -230,5 +225,38 @@ describe("gallery context URLs", () => {
     expect(galleryContextBackUrl({ sort: "random", seed: "abcd1234" })).toBe(
       "/?sort=random&seed=abcd1234"
     );
+  });
+});
+
+describe("postBackLink", () => {
+  it("returns to the search results when a search context is active", () => {
+    expect(
+      postBackLink({ search: { tags: ["cat"], page: 2 }, navGroup: { id: 7, ordinal: 3 } })
+    ).toEqual({ href: "/search?tags=cat&page=2", label: "Back to results" });
+  });
+
+  it("returns to the same gallery page when a gallery context is active", () => {
+    expect(
+      postBackLink({
+        gallery: { sort: "random", seed: "abcd1234", page: 4 },
+        navGroup: { id: 7, ordinal: 3 },
+      })
+    ).toEqual({ href: "/?sort=random&page=4&seed=abcd1234", label: "Back to gallery" });
+  });
+
+  it("returns to the group page holding the current post when arrows follow a group", () => {
+    expect(postBackLink({ navGroup: { id: 7, ordinal: 3 } })).toEqual({
+      href: "/groups/7#p3",
+      label: "Back to group",
+    });
+    // Ordinal 61 lives on the second page of a paginated group.
+    expect(postBackLink({ navGroup: { id: 7, ordinal: 61 } })).toEqual({
+      href: "/groups/7?page=2#p61",
+      label: "Back to group",
+    });
+  });
+
+  it("falls back to the plain gallery with no context", () => {
+    expect(postBackLink({})).toEqual({ href: "/", label: "Back to gallery" });
   });
 });
