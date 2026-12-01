@@ -7,7 +7,9 @@ import { Input } from "@/components/ui/input";
 import { ProgressBar } from "@/components/ui/progress-bar";
 import { InfoBox } from "@/components/ui/info-box";
 import { StatusBadge } from "./status-badge";
+import { TitleStoplistCard } from "./title-stoplist-card";
 import type { SyncStatus } from "@/types/admin";
+import type { UseTitleStoplistReturn } from "@/hooks/admin/use-title-stoplist";
 
 export interface SyncSectionProps {
   syncStatus: SyncStatus | null;
@@ -18,6 +20,7 @@ export interface SyncSectionProps {
   onCustomSync: () => void;
   onCancelSync: () => void;
   formatDate: (dateString: string | null) => string;
+  titleStoplist?: UseTitleStoplistReturn;
 }
 
 export function SyncSection({
@@ -29,6 +32,7 @@ export function SyncSection({
   onCustomSync,
   onCancelSync,
   formatDate,
+  titleStoplist,
 }: SyncSectionProps) {
   return (
     <div className="space-y-5">
@@ -98,6 +102,8 @@ export function SyncSection({
           </Button>
         </div>
       </Card>
+
+      {titleStoplist && <TitleStoplistCard stoplist={titleStoplist} />}
 
       <InfoBox variant="note">
         Syncing imports metadata only. Files stay in Hydrus and are served directly from there.
