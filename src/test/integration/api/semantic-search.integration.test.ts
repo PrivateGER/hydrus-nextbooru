@@ -22,7 +22,7 @@ import { searchSemanticPosts } from "@/lib/search";
 const dimensions = 768;
 const config = {
   baseUrl: "https://openrouter.ai/api/v1",
-  model: "google/gemini-embedding-2-preview",
+  model: "google/gemini-embedding-2",
   dimensions,
   imageMaxResolution: 1024,
 };

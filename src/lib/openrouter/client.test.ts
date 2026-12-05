@@ -105,7 +105,7 @@ describe("OpenRouterClient", () => {
     (global.fetch as ReturnType<typeof vi.fn>).mockResolvedValueOnce(
       createResponse({
         object: "list",
-        model: "google/gemini-embedding-2-preview",
+        model: "google/gemini-embedding-2",
         data: [
           {
             object: "embedding",
@@ -120,7 +120,7 @@ describe("OpenRouterClient", () => {
     const client = new OpenRouterClient({
       apiKey: "or-key",
       baseUrl: OpenRouterClient.getDefaultBaseUrl(),
-      model: "google/gemini-embedding-2-preview",
+      model: "google/gemini-embedding-2",
     });
 
     const result = await client.createEmbedding({
@@ -135,7 +135,7 @@ describe("OpenRouterClient", () => {
 
     expect(url).toBe("https://openrouter.ai/api/v1/embeddings");
     expect(body).toMatchObject({
-      model: "google/gemini-embedding-2-preview",
+      model: "google/gemini-embedding-2",
       input: "blue sky",
       dimensions: 3,
       encoding_format: "float",
@@ -148,7 +148,7 @@ describe("OpenRouterClient", () => {
     (global.fetch as ReturnType<typeof vi.fn>).mockResolvedValueOnce(
       createResponse({
         object: "list",
-        model: "google/gemini-embedding-2-preview",
+        model: "google/gemini-embedding-2",
         data: [{ object: "embedding", embedding: [1, 0, 0], index: 0 }],
       })
     );
@@ -156,7 +156,7 @@ describe("OpenRouterClient", () => {
     const client = new OpenRouterClient({
       apiKey: "or-key",
       baseUrl: OpenRouterClient.getDefaultBaseUrl(),
-      model: "google/gemini-embedding-2-preview",
+      model: "google/gemini-embedding-2",
     });
 
     await client.createImageEmbedding({
@@ -185,7 +185,7 @@ describe("OpenRouterClient", () => {
     (global.fetch as ReturnType<typeof vi.fn>).mockResolvedValueOnce(
       createResponse({
         object: "list",
-        model: "google/gemini-embedding-2-preview",
+        model: "google/gemini-embedding-2",
         data: [
           { object: "embedding", embedding: [1, 0, 0], index: 0 },
           { object: "embedding", embedding: [0, 1, 0], index: 1 },
@@ -196,7 +196,7 @@ describe("OpenRouterClient", () => {
     const client = new OpenRouterClient({
       apiKey: "or-key",
       baseUrl: OpenRouterClient.getDefaultBaseUrl(),
-      model: "google/gemini-embedding-2-preview",
+      model: "google/gemini-embedding-2",
     });
 
     const results = await client.createMediaEmbeddings({
@@ -237,11 +237,60 @@ describe("OpenRouterClient", () => {
     ]);
   });
 
+  it("should send a keyframe set as several image parts of one input", async () => {
+    (global.fetch as ReturnType<typeof vi.fn>).mockResolvedValueOnce(
+      createResponse({
+        object: "list",
+        model: "google/gemini-embedding-2",
+        data: [{ object: "embedding", embedding: [1, 0, 0], index: 0 }],
+      })
+    );
+
+    const client = new OpenRouterClient({
+      apiKey: "or-key",
+      baseUrl: OpenRouterClient.getDefaultBaseUrl(),
+      model: "google/gemini-embedding-2",
+    });
+    const frames = ["a", "b", "c"].map((frame) => `data:image/webp;base64,${frame}`);
+
+    const results = await client.createMediaEmbeddings({
+      media: [{ type: "images", dataUrls: frames }],
+      dimensions: 3,
+    });
+
+    const fetchMock = global.fetch as ReturnType<typeof vi.fn>;
+    const [, requestInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(String(requestInit.body));
+
+    expect(body.input).toEqual([
+      { content: frames.map((url) => ({ type: "image_url", image_url: { url } })) },
+    ]);
+    expect(body.input_type).toBe("search_document");
+    expect(results).toHaveLength(1);
+  });
+
+  it("should refuse a keyframe set larger than the provider's six-image limit without calling the API", async () => {
+    const client = new OpenRouterClient({
+      apiKey: "or-key",
+      baseUrl: OpenRouterClient.getDefaultBaseUrl(),
+      model: "google/gemini-embedding-2",
+    });
+    const frames = Array.from({ length: 7 }, (_, frame) => `data:image/webp;base64,${frame}`);
+
+    await expect(
+      client.createMediaEmbeddings({ media: [{ type: "images", dataUrls: frames }], dimensions: 3 })
+    ).rejects.toThrow(RangeError);
+    await expect(
+      client.createMediaEmbeddings({ media: [{ type: "images", dataUrls: [] }], dimensions: 3 })
+    ).rejects.toThrow(RangeError);
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
   it("should accept embedding responses without indexes when response order matches input order", async () => {
     (global.fetch as ReturnType<typeof vi.fn>).mockResolvedValueOnce(
       createResponse({
         object: "list",
-        model: "google/gemini-embedding-2-preview",
+        model: "google/gemini-embedding-2",
         data: [
           { object: "embedding", embedding: [1, 0, 0] },
           { object: "embedding", embedding: [0, 1, 0] },
@@ -252,7 +301,7 @@ describe("OpenRouterClient", () => {
     const client = new OpenRouterClient({
       apiKey: "or-key",
       baseUrl: OpenRouterClient.getDefaultBaseUrl(),
-      model: "google/gemini-embedding-2-preview",
+      model: "google/gemini-embedding-2",
     });
 
     const results = await client.createMediaEmbeddings({

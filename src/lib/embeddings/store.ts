@@ -1,7 +1,7 @@
 import { Prisma } from "@/generated/prisma/client";
 import { prisma } from "@/lib/db";
 import { EMBEDDING_SUPPORTED_IMAGE_MIMES } from "@/lib/embeddings/mimes";
-import { EMBEDDING_VIDEO_MAX_RESOLUTION } from "@/lib/openrouter/types";
+import { EMBEDDING_VIDEO_MAX_RESOLUTION, type VideoEmbeddingMethod } from "@/lib/openrouter/types";
 import {
   type EmbeddingConfig,
   isSupportedEmbeddingDimensions,
@@ -236,6 +236,16 @@ export async function findEmbeddingPostsToProcess(options: {
   `;
 }
 
+/**
+ * SQL for the `videoMethod` column of a row being written for `postId`: the
+ * method for video posts, NULL for images (whatever the caller passed).
+ */
+function videoMethodSql(postId: number, method: VideoEmbeddingMethod | null | undefined): Prisma.Sql {
+  const value = method === "clip" ? "CLIP" : method === "keyframes" ? "KEYFRAMES" : null;
+  return Prisma.sql`(SELECT CASE WHEN "mimeType" LIKE 'video/%' THEN ${value}::"VideoEmbeddingMethod"
+    ELSE NULL END FROM "Post" WHERE id = ${postId})`;
+}
+
 export async function upsertCompleteEmbedding(options: {
   postId: number;
   config: EmbeddingConfig;
@@ -244,6 +254,8 @@ export async function upsertCompleteEmbedding(options: {
   sourceHeight: number | null;
   processedWidth: number;
   processedHeight: number;
+  /** How a video's input was built; ignored (stored NULL) for images. */
+  videoMethod?: VideoEmbeddingMethod | null;
 }): Promise<void> {
   const { postId, config, sourceWidth, sourceHeight, processedWidth, processedHeight } = options;
   const embedding = validateEmbeddingVector(options.embedding, config.dimensions);
@@ -253,17 +265,19 @@ export async function upsertCompleteEmbedding(options: {
     INSERT INTO "PostEmbedding" (
       "postId", "baseUrl", model, dimensions, "imageMaxResolution",
       "sourceWidth", "sourceHeight", "processedWidth", "processedHeight",
-      embedding, status, "errorMessage", "computedAt", "updatedAt"
+      embedding, "videoMethod", status, "errorMessage", "computedAt", "updatedAt"
     )
     VALUES (
       ${postId}, ${config.baseUrl}, ${config.model}, ${config.dimensions},
       (SELECT CASE WHEN "mimeType" LIKE 'video/%' THEN ${EMBEDDING_VIDEO_MAX_RESOLUTION}::int
         ELSE ${config.imageMaxResolution} END FROM "Post" WHERE id = ${postId}),
       ${sourceWidth}, ${sourceHeight}, ${processedWidth}, ${processedHeight},
-      ${vector}::vector, 'COMPLETE'::"EmbeddingStatus", NULL, NOW(), NOW()
+      ${vector}::vector, ${videoMethodSql(postId, options.videoMethod)},
+      'COMPLETE'::"EmbeddingStatus", NULL, NOW(), NOW()
     )
     ON CONFLICT ("postId", "baseUrl", model, dimensions, "imageMaxResolution")
     DO UPDATE SET
+      "videoMethod" = EXCLUDED."videoMethod",
       "sourceWidth" = EXCLUDED."sourceWidth",
       "sourceHeight" = EXCLUDED."sourceHeight",
       "processedWidth" = EXCLUDED."processedWidth",
@@ -284,6 +298,8 @@ export async function upsertFailedEmbedding(options: {
   sourceHeight?: number | null;
   processedWidth?: number | null;
   processedHeight?: number | null;
+  /** The video method that was attempted; ignored (stored NULL) for images. */
+  videoMethod?: VideoEmbeddingMethod | null;
 }): Promise<void> {
   const message = options.errorMessage.slice(0, 1000);
 
@@ -291,17 +307,19 @@ export async function upsertFailedEmbedding(options: {
     INSERT INTO "PostEmbedding" (
       "postId", "baseUrl", model, dimensions, "imageMaxResolution",
       "sourceWidth", "sourceHeight", "processedWidth", "processedHeight",
-      embedding, status, "errorMessage", "computedAt", "updatedAt"
+      embedding, "videoMethod", status, "errorMessage", "computedAt", "updatedAt"
     )
     VALUES (
       ${options.postId}, ${options.config.baseUrl}, ${options.config.model}, ${options.config.dimensions},
       (SELECT CASE WHEN "mimeType" LIKE 'video/%' THEN ${EMBEDDING_VIDEO_MAX_RESOLUTION}::int
         ELSE ${options.config.imageMaxResolution} END FROM "Post" WHERE id = ${options.postId}),
       ${options.sourceWidth ?? null}, ${options.sourceHeight ?? null}, ${options.processedWidth ?? null}, ${options.processedHeight ?? null},
-      NULL, 'FAILED'::"EmbeddingStatus", ${message}, NOW(), NOW()
+      NULL, ${videoMethodSql(options.postId, options.videoMethod)},
+      'FAILED'::"EmbeddingStatus", ${message}, NOW(), NOW()
     )
     ON CONFLICT ("postId", "baseUrl", model, dimensions, "imageMaxResolution")
     DO UPDATE SET
+      "videoMethod" = EXCLUDED."videoMethod",
       "sourceWidth" = EXCLUDED."sourceWidth",
       "sourceHeight" = EXCLUDED."sourceHeight",
       "processedWidth" = EXCLUDED."processedWidth",

@@ -38,6 +38,7 @@ export async function GET() {
         dimensions: settings.dimensions,
         imageMaxResolution: settings.imageMaxResolution,
         videoEnabled: settings.videoEnabled,
+        videoMethod: settings.videoMethod,
       },
       stats,
       ...batch.snapshot(),
@@ -65,6 +66,7 @@ export async function PUT(request: NextRequest) {
       dimensions: typeof body.dimensions === "number" ? body.dimensions : undefined,
       imageMaxResolution: typeof body.imageMaxResolution === "number" ? body.imageMaxResolution : undefined,
       videoEnabled: typeof body.videoEnabled === "boolean" ? body.videoEnabled : undefined,
+      videoMethod: typeof body.videoMethod === "string" ? body.videoMethod : undefined,
     });
     // Switching the active embedding config changes which PostEmbedding rows the
     // feed's k-NN reads, reshaping neighborhoods — invalidate the cached feed.

@@ -81,7 +81,18 @@ describe("embedding settings", () => {
       dimensions: 768,
       imageMaxResolution: 512,
       videoEnabled: true,
+      videoMethod: "keyframes",
     });
+    expect(
+      toEmbeddingConfig({
+        baseUrl: "https://openrouter.ai/api/v1",
+        model: "embedding-model",
+        dimensions: 768,
+        imageMaxResolution: 512,
+        videoEnabled: true,
+        videoMethod: "clip",
+      }).videoMethod
+    ).toBe("clip");
   });
 
   it("loads settings with masked API key and safe fallbacks for invalid numeric values", async () => {
@@ -92,6 +103,7 @@ describe("embedding settings", () => {
       { key: SETTINGS_KEYS.EMBEDDING_DIMENSIONS, value: "999" },
       { key: SETTINGS_KEYS.EMBEDDING_IMAGE_MAX_RESOLUTION, value: "not-a-number" },
       { key: SETTINGS_KEYS.EMBEDDING_VIDEO_ENABLED, value: "yes" },
+      { key: SETTINGS_KEYS.EMBEDDING_VIDEO_METHOD, value: "fast" },
     ]);
 
     await expect(getEmbeddingSettings()).resolves.toEqual({
@@ -104,6 +116,8 @@ describe("embedding settings", () => {
       dimensions: DEFAULT_EMBEDDING_DIMENSIONS,
       imageMaxResolution: DEFAULT_EMBEDDING_IMAGE_MAX_RESOLUTION,
       videoEnabled: false,
+      // An unknown stored method falls back to the default.
+      videoMethod: "keyframes",
     });
     expect(mockMaskApiKey).toHaveBeenCalledWith("or-secret-key");
   });
@@ -113,6 +127,7 @@ describe("embedding settings", () => {
       { key: SETTINGS_KEYS.EMBEDDING_DIMENSIONS, value: "768" },
       { key: SETTINGS_KEYS.EMBEDDING_IMAGE_MAX_RESOLUTION, value: "2048" },
       { key: SETTINGS_KEYS.EMBEDDING_VIDEO_ENABLED, value: "true" },
+      { key: SETTINGS_KEYS.EMBEDDING_VIDEO_METHOD, value: "clip" },
     ]);
 
     await expect(getEmbeddingOpenRouterSettings()).resolves.toEqual({
@@ -123,6 +138,7 @@ describe("embedding settings", () => {
       dimensions: 768,
       imageMaxResolution: 2048,
       videoEnabled: true,
+      videoMethod: "clip",
     });
   });
 
@@ -134,6 +150,7 @@ describe("embedding settings", () => {
       dimensions: 3072,
       imageMaxResolution: 1536,
       videoEnabled: true,
+      videoMethod: "clip",
     });
 
     expect(mockUpdateSettings).toHaveBeenCalledWith({
@@ -143,6 +160,7 @@ describe("embedding settings", () => {
       [SETTINGS_KEYS.EMBEDDING_DIMENSIONS]: "3072",
       [SETTINGS_KEYS.EMBEDDING_IMAGE_MAX_RESOLUTION]: "1536",
       [SETTINGS_KEYS.EMBEDDING_VIDEO_ENABLED]: "true",
+      [SETTINGS_KEYS.EMBEDDING_VIDEO_METHOD]: "clip",
     });
   });
 
@@ -158,6 +176,9 @@ describe("embedding settings", () => {
     );
     await expect(updateEmbeddingSettings({ baseUrl: `https://example.com/${"a".repeat(2048)}` })).rejects.toThrow(
       "Embedding base URL must be 2048 characters or fewer"
+    );
+    await expect(updateEmbeddingSettings({ videoMethod: "fast" })).rejects.toThrow(
+      "Video embedding method must be one of: clip, keyframes"
     );
     expect(mockUpdateSettings).not.toHaveBeenCalled();
   });

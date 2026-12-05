@@ -6,7 +6,9 @@ import {
   DEFAULT_EMBEDDING_DIMENSIONS,
   DEFAULT_EMBEDDING_IMAGE_MAX_RESOLUTION,
   DEFAULT_EMBEDDING_VIDEO_ENABLED,
+  DEFAULT_EMBEDDING_VIDEO_METHOD,
   DEFAULT_EMBEDDING_MODEL,
+  type VideoEmbeddingMethod,
   POPULAR_EMBEDDING_MODELS,
 } from "@/lib/openrouter/types";
 import type { EmbeddingAdminStatus, Message } from "@/types/admin";
@@ -29,6 +31,8 @@ export interface UseEmbeddingsReturn {
   setImageMaxResolution: (value: number) => void;
   videoEnabled: boolean;
   setVideoEnabled: (value: boolean) => void;
+  videoMethod: VideoEmbeddingMethod;
+  setVideoMethod: (value: VideoEmbeddingMethod) => void;
   fetchStatus: () => Promise<void>;
   saveSettings: () => Promise<void>;
   computeMissing: () => Promise<void>;
@@ -52,6 +56,7 @@ export function useEmbeddings(
   const [dimensions, setDimensions] = useState(DEFAULT_EMBEDDING_DIMENSIONS);
   const [imageMaxResolution, setImageMaxResolution] = useState(DEFAULT_EMBEDDING_IMAGE_MAX_RESOLUTION);
   const [videoEnabled, setVideoEnabled] = useState(DEFAULT_EMBEDDING_VIDEO_ENABLED);
+  const [videoMethod, setVideoMethod] = useState<VideoEmbeddingMethod>(DEFAULT_EMBEDDING_VIDEO_METHOD);
 
   const applyStatus = useCallback((data: EmbeddingAdminStatus) => {
     setStatus(data);
@@ -61,6 +66,7 @@ export function useEmbeddings(
     setDimensions(data.settings.dimensions);
     setImageMaxResolution(data.settings.imageMaxResolution);
     setVideoEnabled(data.settings.videoEnabled);
+    setVideoMethod(data.settings.videoMethod ?? DEFAULT_EMBEDDING_VIDEO_METHOD);
 
     if (!POPULAR_EMBEDDING_MODELS.some((candidate) => candidate.id === data.settings.model)) {
       setCustomModel(data.settings.model);
@@ -137,6 +143,7 @@ export function useEmbeddings(
           dimensions,
           imageMaxResolution,
           videoEnabled,
+          videoMethod,
         }),
       });
 
@@ -165,6 +172,7 @@ export function useEmbeddings(
     dimensions,
     imageMaxResolution,
     videoEnabled,
+    videoMethod,
     setMessage,
     triggerSuccessAnimation,
     fetchStatus,
@@ -246,6 +254,8 @@ export function useEmbeddings(
     setImageMaxResolution,
     videoEnabled,
     setVideoEnabled,
+    videoMethod,
+    setVideoMethod,
     fetchStatus,
     saveSettings,
     computeMissing: () => startBatch(false),

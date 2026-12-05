@@ -19,7 +19,7 @@ vi.mock("@/lib/db", () => ({
 
 const config = {
   baseUrl: "https://openrouter.ai/api/v1",
-  model: "google/gemini-embedding-2-preview",
+  model: "google/gemini-embedding-2",
   dimensions: 768,
   imageMaxResolution: 1024,
   videoEnabled: false,

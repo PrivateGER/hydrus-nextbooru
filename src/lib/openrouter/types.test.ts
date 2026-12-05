@@ -32,11 +32,12 @@ describe("OpenRouter model suggestions", () => {
   it("only suggests embedding models that match the indexed multimodal search defaults", () => {
     expect(POPULAR_EMBEDDING_MODELS).toEqual([
       {
-        id: DEFAULT_EMBEDDING_MODEL,
-        name: "Gemini Embedding 2 Preview",
+        id: "google/gemini-embedding-2",
+        name: "Gemini Embedding 2",
         vision: true,
         dimensions: [768, 1536, 3072],
       },
     ]);
+    expect(DEFAULT_EMBEDDING_MODEL).toBe("google/gemini-embedding-2");
   });
 });

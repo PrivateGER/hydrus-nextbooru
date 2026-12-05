@@ -1,9 +1,11 @@
 import { spawn } from "child_process";
 import { tmpdir } from "os";
 import { join } from "path";
-import { readFile, rm } from "fs/promises";
+import { mkdtemp, readFile, rm } from "fs/promises";
 import { randomUUID } from "crypto";
+import { preprocessImageBufferForEmbedding } from "@/lib/embeddings/image";
 import {
+  EMBEDDING_VIDEO_KEYFRAME_COUNT,
   EMBEDDING_VIDEO_MAX_RESOLUTION,
   EMBEDDING_VIDEO_SAMPLE_WINDOW_COUNT,
   EMBEDDING_VIDEO_SAMPLE_WINDOW_SECONDS,
@@ -394,6 +396,33 @@ async function transcodeSample(
   ]);
 }
 
+interface VideoSample {
+  probe: VideoProbe;
+  ranges: TimeRange[];
+  width: number;
+  height: number;
+}
+
+/**
+ * Transcode the black-trimmed, windowed 480p / 2 fps sample of `filePath`
+ * into `outputPath`. Both embedding methods start from this sample so they
+ * see the same content.
+ */
+async function writeVideoSample(filePath: string, outputPath: string): Promise<VideoSample> {
+  const probe = await probeVideo(filePath);
+  const analysis = await analyzeLuma(filePath);
+  const skipped = extendBlackThroughFades(analysis.blackIntervals, analysis.frames, probe.durationSeconds);
+  const ranges = planVideoSampleWindows(probe.durationSeconds, skipped);
+
+  await transcodeSample(filePath, ranges, outputPath);
+  const output = await ffprobe(outputPath);
+  const outputStream = output.streams?.find((stream) => stream.codec_type === "video");
+  if (!outputStream?.width || !outputStream.height) {
+    throw new Error("Processed video sample has no video stream");
+  }
+  return { probe, ranges, width: outputStream.width, height: outputStream.height };
+}
+
 /**
  * Turn a video file into a small mp4 sample suitable for a video embedding
  * request: black leaders/fades removed, at most
@@ -401,33 +430,112 @@ async function transcodeSample(
  * seconds, audio stripped, 480p, 2 fps.
  */
 export async function preprocessVideoForEmbedding(filePath: string): Promise<ProcessedEmbeddingVideo> {
-  const probe = await probeVideo(filePath);
-  const analysis = await analyzeLuma(filePath);
-  const skipped = extendBlackThroughFades(analysis.blackIntervals, analysis.frames, probe.durationSeconds);
-  const ranges = planVideoSampleWindows(probe.durationSeconds, skipped);
-
   const outputPath = join(tmpdir(), `embed-video-${randomUUID()}.mp4`);
   try {
-    await transcodeSample(filePath, ranges, outputPath);
-    const [data, output] = await Promise.all([readFile(outputPath), ffprobe(outputPath)]);
+    const sample = await writeVideoSample(filePath, outputPath);
+    const data = await readFile(outputPath);
     if (data.byteLength > MAX_PROCESSED_BYTES) {
       throw new Error(`Processed video sample is ${data.byteLength} bytes; expected under ${MAX_PROCESSED_BYTES}`);
-    }
-    const outputStream = output.streams?.find((stream) => stream.codec_type === "video");
-    if (!outputStream?.width || !outputStream.height) {
-      throw new Error("Processed video sample has no video stream");
     }
 
     return {
       dataUrl: `data:video/mp4;base64,${data.toString("base64")}`,
       format: "mp4",
-      sourceWidth: probe.width,
-      sourceHeight: probe.height,
-      processedWidth: outputStream.width,
-      processedHeight: outputStream.height,
-      sampledRanges: ranges,
+      sourceWidth: sample.probe.width,
+      sourceHeight: sample.probe.height,
+      processedWidth: sample.width,
+      processedHeight: sample.height,
+      sampledRanges: sample.ranges,
     };
   } finally {
     await rm(outputPath, { force: true });
+  }
+}
+
+export interface ProcessedEmbeddingKeyframes {
+  /** WebP data URLs in timeline order, at most {@link EMBEDDING_VIDEO_KEYFRAME_COUNT}. */
+  dataUrls: string[];
+  sourceWidth: number | null;
+  sourceHeight: number | null;
+  processedWidth: number;
+  processedHeight: number;
+  sampledRanges: TimeRange[];
+}
+
+/**
+ * Indices of `count` frames spread evenly over `frameCount` frames, taking the
+ * centre of each equal slice. A sample shorter than `count` frames yields
+ * every frame once.
+ */
+export function pickKeyframeIndices(frameCount: number, count: number = EMBEDDING_VIDEO_KEYFRAME_COUNT): number[] {
+  if (!Number.isInteger(frameCount) || frameCount < 1) {
+    throw new RangeError(`frameCount must be a positive integer, got ${frameCount}`);
+  }
+  if (!Number.isInteger(count) || count < 1) {
+    throw new RangeError(`count must be a positive integer, got ${count}`);
+  }
+  const picked = Math.min(count, frameCount);
+  return Array.from({ length: picked }, (_, index) =>
+    Math.min(frameCount - 1, Math.floor(((index + 0.5) * frameCount) / picked))
+  );
+}
+
+async function countVideoFrames(filePath: string): Promise<number> {
+  const output = await runProcess(FFPROBE, [
+    "-v", "error",
+    "-count_frames",
+    "-select_streams", "v:0",
+    "-show_entries", "stream=nb_read_frames",
+    "-of", "csv=p=0",
+    filePath,
+  ]);
+  const frames = Number.parseInt(output.trim(), 10);
+  if (!Number.isInteger(frames) || frames < 1) {
+    throw new Error(`Could not count frames in the video sample (${output.trim()})`);
+  }
+  return frames;
+}
+
+/**
+ * Turn a video into up to {@link EMBEDDING_VIDEO_KEYFRAME_COUNT} evenly spaced
+ * frames of the same sample {@link preprocessVideoForEmbedding} encodes, each
+ * as a WebP image. Embedded together as one multi-image input they cost six
+ * image embeddings instead of a per-second video price.
+ */
+export async function preprocessVideoKeyframesForEmbedding(filePath: string): Promise<ProcessedEmbeddingKeyframes> {
+  const workDir = await mkdtemp(join(tmpdir(), "embed-keyframes-"));
+  try {
+    const samplePath = join(workDir, "sample.mp4");
+    const sample = await writeVideoSample(filePath, samplePath);
+    const indices = pickKeyframeIndices(await countVideoFrames(samplePath));
+    const selectExpr = indices.map((index) => `eq(n\\,${index})`).join("+");
+
+    await runProcess(FFMPEG, [
+      "-hide_banner", "-nostdin",
+      "-i", samplePath,
+      "-vf", `select='${selectExpr}'`,
+      "-fps_mode", "passthrough",
+      "-f", "image2",
+      "-y", join(workDir, "keyframe-%02d.png"),
+    ]);
+
+    const dataUrls: string[] = [];
+    for (let index = 1; index <= indices.length; index++) {
+      const frame = await readFile(join(workDir, `keyframe-${String(index).padStart(2, "0")}.png`));
+      // Frames are already <= 480p; this only re-encodes them as WebP.
+      const image = await preprocessImageBufferForEmbedding(frame, EMBEDDING_VIDEO_MAX_RESOLUTION);
+      dataUrls.push(image.dataUrl);
+    }
+
+    return {
+      dataUrls,
+      sourceWidth: sample.probe.width,
+      sourceHeight: sample.probe.height,
+      processedWidth: sample.width,
+      processedHeight: sample.height,
+      sampledRanges: sample.ranges,
+    };
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
   }
 }

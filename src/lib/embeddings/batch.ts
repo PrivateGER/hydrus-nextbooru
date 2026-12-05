@@ -4,7 +4,12 @@ import type { EmbeddingMediaInput } from "@/lib/openrouter/types";
 import { buildFilePath } from "@/lib/hydrus/paths";
 import { aiLog } from "@/lib/logger";
 import { preprocessImageForEmbedding } from "@/lib/embeddings/image";
-import { isVideoToolingAvailable, preprocessVideoForEmbedding } from "@/lib/embeddings/video";
+import {
+  isVideoToolingAvailable,
+  preprocessVideoForEmbedding,
+  preprocessVideoKeyframesForEmbedding,
+} from "@/lib/embeddings/video";
+import { DEFAULT_EMBEDDING_VIDEO_METHOD, type VideoEmbeddingMethod } from "@/lib/openrouter/types";
 import {
   getEmbeddingOpenRouterSettings,
   isEmbeddingProviderConfigured,
@@ -37,6 +42,13 @@ interface PreparedMedia {
   sourceHeight: number | null;
   processedWidth: number;
   processedHeight: number;
+  /** How a video's input was built; null for images. */
+  videoMethod: VideoEmbeddingMethod | null;
+}
+
+/** The video method new embeddings use under `config`. */
+function activeVideoMethod(config: EmbeddingConfig): VideoEmbeddingMethod {
+  return config.videoMethod ?? DEFAULT_EMBEDDING_VIDEO_METHOD;
 }
 
 export interface BatchEmbeddingOptions {
@@ -172,6 +184,17 @@ async function recordFailedEmbeddingBatch(options: {
 async function preprocessPost(post: EmbeddingPostToProcess, config: EmbeddingConfig): Promise<PreparedMedia> {
   const filePath = buildFilePath(post.hash, post.extension);
   if (post.mimeType.startsWith("video/")) {
+    if (activeVideoMethod(config) === "keyframes") {
+      const keyframes = await preprocessVideoKeyframesForEmbedding(filePath);
+      return {
+        input: { type: "images", dataUrls: keyframes.dataUrls },
+        sourceWidth: keyframes.sourceWidth,
+        sourceHeight: keyframes.sourceHeight,
+        processedWidth: keyframes.processedWidth,
+        processedHeight: keyframes.processedHeight,
+        videoMethod: "keyframes",
+      };
+    }
     const video = await preprocessVideoForEmbedding(filePath);
     return {
       input: { type: "video", dataUrl: video.dataUrl, format: video.format },
@@ -179,6 +202,7 @@ async function preprocessPost(post: EmbeddingPostToProcess, config: EmbeddingCon
       sourceHeight: video.sourceHeight,
       processedWidth: video.processedWidth,
       processedHeight: video.processedHeight,
+      videoMethod: "clip",
     };
   }
 
@@ -189,6 +213,7 @@ async function preprocessPost(post: EmbeddingPostToProcess, config: EmbeddingCon
     sourceHeight: image.sourceHeight,
     processedWidth: image.processedWidth,
     processedHeight: image.processedHeight,
+    videoMethod: null,
   };
 }
 
@@ -226,6 +251,12 @@ async function computeEmbeddingPostBatch(options: {
   let chunk: PreparedPost[] = [];
   let chunkBytes = 0;
   for (const item of prepared) {
+    // Google documents at most 6 images per request, and a keyframe input
+    // already carries 6, so each keyframe video gets a request of its own.
+    if (item.media.input.type === "images") {
+      chunks.push([item]);
+      continue;
+    }
     const bytes = item.media.input.dataUrl.length;
     if (chunk.length > 0 && chunkBytes + bytes > MAX_EMBEDDING_REQUEST_BYTES) {
       chunks.push(chunk);
@@ -337,6 +368,7 @@ async function recordCompleteEmbedding(options: {
       sourceHeight: prepared.sourceHeight,
       processedWidth: prepared.processedWidth,
       processedHeight: prepared.processedHeight,
+      videoMethod: prepared.videoMethod,
     });
     return true;
   } catch (error) {
@@ -368,5 +400,8 @@ async function recordFailedEmbedding(options: {
     sourceHeight: prepared?.sourceHeight ?? post.height,
     processedWidth: prepared?.processedWidth ?? null,
     processedHeight: prepared?.processedHeight ?? null,
+    // A failure before preprocessing finished still records the attempted method.
+    videoMethod: prepared?.videoMethod
+      ?? (post.mimeType.startsWith("video/") ? activeVideoMethod(config) : null),
   });
 }

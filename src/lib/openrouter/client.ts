@@ -17,7 +17,7 @@ import type {
   EmbeddingMediaInput,
   EmbeddingMultimodalInput,
 } from "./types";
-import { DEFAULT_CHAT_MODEL, EMBEDDING_INPUT_TYPES } from "./types";
+import { DEFAULT_CHAT_MODEL, EMBEDDING_INPUT_TYPES, EMBEDDING_VIDEO_KEYFRAME_COUNT } from "./types";
 import pLimit from "p-limit";
 import { aiLog } from "@/lib/logger";
 import { DEFAULT_BASE_URL, normalizeBaseUrl } from "./base-url";
@@ -547,7 +547,7 @@ TRANSLATION:
       dimensions: request.dimensions,
       input_type: EMBEDDING_INPUT_TYPES.SEARCH_DOCUMENT,
       input: request.media.map<EmbeddingMultimodalInput>((media) => ({
-        content: [toEmbeddingContentPart(media)],
+        content: toEmbeddingContentParts(media),
       })),
     });
   }
@@ -694,9 +694,17 @@ export class OpenRouterConfigError extends Error {
   }
 }
 
-function toEmbeddingContentPart(media: EmbeddingMediaInput): EmbeddingMultimodalInput["content"][number] {
+function toEmbeddingContentParts(media: EmbeddingMediaInput): EmbeddingMultimodalInput["content"] {
   if (media.type === "video") {
-    return { type: "input_video", input_video: { data: media.dataUrl, format: media.format } };
+    return [{ type: "input_video", input_video: { data: media.dataUrl, format: media.format } }];
   }
-  return { type: "image_url", image_url: { url: media.dataUrl } };
+  if (media.type === "images") {
+    if (media.dataUrls.length < 1 || media.dataUrls.length > EMBEDDING_VIDEO_KEYFRAME_COUNT) {
+      throw new RangeError(
+        `A multi-image embedding input needs 1-${EMBEDDING_VIDEO_KEYFRAME_COUNT} images, got ${media.dataUrls.length}`
+      );
+    }
+    return media.dataUrls.map((url) => ({ type: "image_url" as const, image_url: { url } }));
+  }
+  return [{ type: "image_url", image_url: { url: media.dataUrl } }];
 }
