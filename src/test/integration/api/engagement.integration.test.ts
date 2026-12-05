@@ -6,7 +6,7 @@ import { createPost } from '../factories';
 import * as impressionsRoute from '@/app/api/impressions/route';
 import * as dwellRoute from '@/app/api/posts/[hash]/dwell/route';
 import * as viewRoute from '@/app/api/posts/[hash]/view/route';
-import { MAX_DWELL_MS } from '@/lib/engagement';
+import { MAX_DWELL_MS, PAGED_INTEREST_MS } from '@/lib/engagement';
 import { refreshTasteProfile, getLatestTasteProfile } from '@/lib/taste-profile';
 
 function post(url: string, body: unknown) {
@@ -154,11 +154,25 @@ describe('engagement signals (Integration)', () => {
       });
     });
 
-    it('creates the view row when the view beacon was lost, as an open or a paged arrival', async () => {
+    it('counts one view per visit whichever of view and dwell arrives first', async () => {
       const prisma = getTestPrisma();
       const [a, b] = [await createPost(prisma), await createPost(prisma)];
+      const view = (hash: string, via: string) =>
+        viewRoute.POST(
+          new NextRequest(`http://localhost/api/posts/${hash}/view`, {
+            method: 'POST',
+            body: JSON.stringify({ via }),
+            headers: { 'Content-Type': 'application/json' },
+          }),
+          { params: Promise.resolve({ hash }) }
+        );
+
+      // Dwell lands first, then the view of the same short visit.
       await reportDwell(a.hash, { ms: 2500 });
+      await view(a.hash, 'open');
       await reportDwell(b.hash, { ms: 700, paged: true });
+      await view(b.hash, 'paged');
+
       expect(await prisma.postView.findUniqueOrThrow({ where: { postId: a.id } })).toMatchObject({
         viewCount: 1,
         pagedViewCount: 0,
@@ -171,6 +185,27 @@ describe('engagement signals (Integration)', () => {
         pagedDwellMs: 700,
         pagedDwellVisits: 1,
       });
+    });
+
+    it('counts stopping on a paged post (long look or video) as one view of interest', async () => {
+      const prisma = getTestPrisma();
+      const [glance, look, video] = [await createPost(prisma), await createPost(prisma), await createPost(prisma)];
+      await reportDwell(glance.hash, { ms: PAGED_INTEREST_MS - 1, paged: true });
+      await reportDwell(look.hash, { ms: PAGED_INTEREST_MS, paged: true });
+      await reportDwell(video.hash, { ms: 2000, videoMs: PAGED_INTEREST_MS, paged: true });
+      // An open visit is already counted by its view beacon: no extra view however long.
+      await reportDwell(glance.hash, { ms: PAGED_INTEREST_MS * 3 });
+
+      const rows = new Map((await prisma.postView.findMany()).map((row) => [row.postId, row]));
+      expect(rows.get(glance.id)).toMatchObject({ viewCount: 0, pagedDwellVisits: 1, dwellVisits: 2 });
+      expect(rows.get(look.id)).toMatchObject({ viewCount: 1 });
+      expect(rows.get(video.id)).toMatchObject({ viewCount: 1, videoWatchedMs: PAGED_INTEREST_MS });
+
+      // ...and the taste profile then uses it like any other view.
+      const favorite = await createPost(prisma);
+      await prisma.favorite.create({ data: { postId: favorite.id } });
+      await refreshTasteProfile({ force: true });
+      expect((await getLatestTasteProfile())!.data).toMatchObject({ favoriteCount: 1, viewCount: 2 });
     });
 
     it('rejects bad bodies and unknown posts', async () => {

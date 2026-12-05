@@ -37,14 +37,14 @@ export function KeyboardNavigation({
         case "ArrowLeft":
         case "a":
           if (prevUrl) {
-            markPagingNavigation();
+            markPagingNavigation(prevUrl);
             router.push(prevUrl);
           }
           break;
         case "ArrowRight":
         case "d":
           if (nextUrl) {
-            markPagingNavigation();
+            markPagingNavigation(nextUrl);
             router.push(nextUrl);
           }
           break;

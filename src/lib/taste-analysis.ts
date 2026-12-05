@@ -129,16 +129,16 @@ export function liftTags(
     });
   }
 
-  scored.sort(
-    (left, right) =>
-      right.score - left.score ||
-      right.lift.count - left.lift.count ||
-      left.lift.name.localeCompare(right.lift.name),
-  );
-  return collapseAliases(scored.map((entry) => entry.lift), postsByTag).slice(
-    0,
-    Math.max(0, options.limit),
-  );
+  const ranked = (entries: { lift: TagLift; score: number }[]) =>
+    entries.sort(
+      (left, right) =>
+        right.score - left.score ||
+        right.lift.count - left.lift.count ||
+        left.lift.name.localeCompare(right.lift.name),
+    );
+  return ranked(collapseAliases(ranked(scored), postsByTag))
+    .slice(0, Math.max(0, options.limit))
+    .map((entry) => entry.lift);
 }
 
 /**
@@ -149,34 +149,35 @@ const MIN_ALIAS_POSTS = 5;
 
 /**
  * Fold tags of one category that sit on exactly the same posts (at least
- * {@link MIN_ALIAS_POSTS}) into a single entry at the position of the
- * highest-ranked one, named after the highest-ranked non-numeric name.
+ * {@link MIN_ALIAS_POSTS}) into a single entry: the highest-ranked
+ * non-numeric tag, with ITS OWN lift and score (aliases share the set's
+ * counts but not their library counts, so a rare numeric id's lift must not
+ * be shown under a common handle). `entries` must be ranked best first.
  */
-function collapseAliases(lifts: readonly TagLift[], postsByTag: ReadonlyMap<number, string>): TagLift[] {
-  const groups = new Map<string, TagLift[]>();
-  const order: string[] = [];
-  for (const lift of lifts) {
+function collapseAliases(
+  entries: readonly { lift: TagLift; score: number }[],
+  postsByTag: ReadonlyMap<number, string>,
+): { lift: TagLift; score: number }[] {
+  const groups = new Map<string, { lift: TagLift; score: number }[]>();
+  for (const entry of entries) {
+    const { lift } = entry;
     const key =
       lift.count >= MIN_ALIAS_POSTS
         ? `${lift.category}|${postsByTag.get(lift.tagId) ?? lift.tagId}`
         : `tag|${lift.tagId}`;
     const group = groups.get(key);
-    if (group) {
-      group.push(lift);
-    } else {
-      groups.set(key, [lift]);
-      order.push(key);
-    }
+    if (group) group.push(entry);
+    else groups.set(key, [entry]);
   }
-  return order.map((key) => {
-    const group = groups.get(key)!;
+  return [...groups.values()].map((group) => {
     if (group.length === 1) return group[0];
-    const preferred = group.find((lift) => !isNumericTagName(lift.name)) ?? group[0];
+    const preferred = group.find((entry) => !isNumericTagName(entry.lift.name)) ?? group[0];
     return {
-      ...group[0],
-      tagId: preferred.tagId,
-      name: preferred.name,
-      aliases: group.filter((lift) => lift !== preferred).map((lift) => lift.name),
+      score: preferred.score,
+      lift: {
+        ...preferred.lift,
+        aliases: group.filter((entry) => entry !== preferred).map((entry) => entry.lift.name),
+      },
     };
   });
 }

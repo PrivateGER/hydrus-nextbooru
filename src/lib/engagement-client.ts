@@ -14,6 +14,46 @@ export const IMPRESSION_FLUSH_MS = 10_000;
 /** Mirrors MAX_IMPRESSION_BATCH on the server. */
 export const IMPRESSION_BATCH = 200;
 
+/**
+ * IntersectionObserver thresholds for cards. Fine steps at the low end let a
+ * card many viewports tall (a long strip in the masonry grid, whose visible
+ * ratio never gets near 0.5) report again as it fills more of the screen, so
+ * the "fills half the viewport" rule in {@link isCardSeenEnough} gets a
+ * chance to become true. Covers cards up to 100 viewports tall.
+ */
+export const IMPRESSION_THRESHOLDS = [
+  0, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.08, 0.1, 0.125, 0.15, 0.2, 0.25, 0.3, 0.4,
+  IMPRESSION_VISIBLE_RATIO, 0.75, 1,
+];
+
+/**
+ * Whether enough of a card is on screen to start its one-second count: at
+ * least half of the card, or, for a card taller than twice the viewport, a
+ * stretch of it filling at least half the viewport.
+ */
+export function isCardSeenEnough(entry: {
+  isIntersecting: boolean;
+  intersectionRatio: number;
+  visibleHeight: number;
+  viewportHeight: number | null;
+}): boolean {
+  if (!entry.isIntersecting) return false;
+  if (entry.intersectionRatio >= IMPRESSION_VISIBLE_RATIO) return true;
+  return entry.viewportHeight !== null && entry.visibleHeight >= entry.viewportHeight * IMPRESSION_VISIBLE_RATIO;
+}
+
+/**
+ * The first candidate actually rendered on screen. Cached pages (<Activity>)
+ * and the group reader can hold another, hidden element for the same post.
+ * Browsers without checkVisibility (pre-2023) take the first candidate.
+ */
+export function pickVisible<T extends { checkVisibility?: () => boolean }>(candidates: Iterable<T>): T | null {
+  for (const candidate of candidates) {
+    if (typeof candidate.checkVisibility !== "function" || candidate.checkVisibility()) return candidate;
+  }
+  return null;
+}
+
 export interface ImpressionBatcher {
   add(surface: ImpressionSurfaceName, hash: string): void;
   /** Send everything pending, in batches of at most IMPRESSION_BATCH per surface. */
@@ -78,20 +118,27 @@ export function isAttending(signals: AttentionSignals): boolean {
   return signals.focused && signals.msSinceInput < IDLE_AFTER_MS;
 }
 
-/** Sums the time between ticks during which the page was attended. */
+/**
+ * Sums attended time. Each tick credits the interval since the previous one
+ * by the state that held at its START, then records the state now. So ending
+ * a visit with `tick(false)` (the tab was just hidden) still credits the last
+ * partial interval, and a visit shorter than one tick is not lost.
+ */
 export interface AttentionMeter {
-  tick(attending: boolean): void;
+  tick(attendingNow: boolean): void;
   totalMs(): number;
 }
 
-export function createAttentionMeter(now: () => number): AttentionMeter {
+export function createAttentionMeter(now: () => number, attendingAtStart: boolean): AttentionMeter {
   let last = now();
+  let attending = attendingAtStart;
   let total = 0;
   return {
-    tick(attending) {
+    tick(attendingNow) {
       const current = now();
       if (attending) total += Math.min(MAX_TICK_MS, Math.max(0, current - last));
       last = current;
+      attending = attendingNow;
     },
     totalMs() {
       return Math.round(total);
@@ -101,22 +148,38 @@ export function createAttentionMeter(now: () => number): AttentionMeter {
 
 /** How long a paging mark waits for the next post page to claim it. */
 export const PAGING_MARK_TTL_MS = 5_000;
-let pagingMarkedAt: number | null = null;
+let pagingMark: { at: number; hash: string | null } | null = null;
 
-/**
- * Note that the coming navigation steps to the next/previous post (arrow
- * keys, swipe, prev/next buttons) rather than choosing one, so the post page
- * it lands on records a paged arrival instead of an open.
- */
-export function markPagingNavigation(now: number = Date.now()): void {
-  pagingMarkedAt = now;
+/** The post hash a /post/<hash> URL points to, or null. */
+export function postHashFromUrl(url: string): string | null {
+  const match = /\/post\/([a-fA-F0-9]{64})(?:[/?#]|$)/.exec(url);
+  return match ? match[1].toLowerCase() : null;
 }
 
-/** Whether this page was reached by paging; clears the mark either way. */
-export function consumePagingNavigation(now: number = Date.now()): boolean {
-  const marked = pagingMarkedAt !== null && now - pagingMarkedAt <= PAGING_MARK_TTL_MS;
-  pagingMarkedAt = null;
-  return marked;
+/**
+ * Note that the coming navigation to `destination` steps to the next or
+ * previous post (arrow keys, swipe, prev/next buttons) rather than choosing
+ * one, so the post page it lands on records a paged arrival instead of an
+ * open. The mark names its destination, so no other post can claim it.
+ */
+export function markPagingNavigation(destination: string, now: number = Date.now()): void {
+  pagingMark = { at: now, hash: postHashFromUrl(destination) };
+}
+
+/**
+ * Whether the post `hash` was reached by paging. Clears the mark whoever
+ * asks, so a mark left by a page that was restored from cache (and did not
+ * need it) cannot be picked up by a later, deliberate open.
+ */
+export function consumePagingNavigation(hash: string, now: number = Date.now()): boolean {
+  const mark = pagingMark;
+  pagingMark = null;
+  return (
+    mark !== null &&
+    now - mark.at <= PAGING_MARK_TTL_MS &&
+    mark.hash !== null &&
+    mark.hash === hash.toLowerCase()
+  );
 }
 
 let lastInputAt: number | null = null;
@@ -142,15 +205,6 @@ export function watchInput(): void {
 /** Milliseconds since the last input seen by {@link watchInput} (Infinity before it started). */
 export function msSinceInput(): number {
   return lastInputAt === null ? Number.POSITIVE_INFINITY : performance.now() - lastInputAt;
-}
-
-/** Unique time covered by a media element's `played` ranges, ms. */
-export function playedMs(ranges: { length: number; start(index: number): number; end(index: number): number }): number {
-  let seconds = 0;
-  for (let index = 0; index < ranges.length; index += 1) {
-    seconds += Math.max(0, ranges.end(index) - ranges.start(index));
-  }
-  return Math.round(seconds * 1000);
 }
 
 /** POST a JSON body that survives the page being closed: sendBeacon when available, else keepalive fetch. */

@@ -223,7 +223,8 @@ async function TasteContent() {
             <h2 className="text-lg font-semibold">What it is made of</h2>
             <p className="text-sm text-zinc-500 dark:text-zinc-400">
               Your favorites grouped by how they look. The percentage is each group&apos;s share of
-              your taste, which is also roughly its share of the For You feed.
+              your taste, with recent favorites weighing more. (The For You feed&apos;s own mix also
+              depends on its settings and exploration.)
             </p>
           </div>
           {shownClusters.map((cluster, index) => (

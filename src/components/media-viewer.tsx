@@ -165,10 +165,10 @@ function MediaViewerContent({
     // Only trigger if horizontal swipe > threshold and more horizontal than vertical
     if (Math.abs(deltaX) > 50 && Math.abs(deltaX) > Math.abs(deltaY)) {
       if (deltaX < 0 && nextUrl) {
-        markPagingNavigation();
+        markPagingNavigation(nextUrl);
         router.push(nextUrl);
       } else if (deltaX > 0 && prevUrl) {
-        markPagingNavigation();
+        markPagingNavigation(prevUrl);
         router.push(prevUrl);
       }
     }
@@ -262,7 +262,7 @@ function MediaViewerContent({
       {prevUrl !== undefined && (
         <Link
           href={prevUrl}
-          onClick={() => markPagingNavigation()}
+          onClick={() => markPagingNavigation(prevUrl)}
           className="absolute left-2 lg:left-4 top-1/2 z-10 flex h-10 w-10 lg:h-12 lg:w-12 -translate-y-1/2 items-center justify-center rounded-full bg-black/60 text-white transition-opacity hover:bg-black/80 lg:opacity-0 lg:group-hover:opacity-100"
           aria-label="Previous image"
         >
@@ -373,7 +373,7 @@ function MediaViewerContent({
       {nextUrl !== undefined && (
         <Link
           href={nextUrl}
-          onClick={() => markPagingNavigation()}
+          onClick={() => markPagingNavigation(nextUrl)}
           className="absolute right-2 lg:right-4 top-1/2 z-10 flex h-10 w-10 lg:h-12 lg:w-12 -translate-y-1/2 items-center justify-center rounded-full bg-black/60 text-white transition-opacity hover:bg-black/80 lg:opacity-0 lg:group-hover:opacity-100"
           aria-label="Next image"
         >

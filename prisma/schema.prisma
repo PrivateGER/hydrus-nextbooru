@@ -524,7 +524,7 @@ model PostView {
   /// The part of dwellMs / dwellVisits from paged arrivals.
   pagedDwellMs Int      @default(0)
   pagedDwellVisits Int  @default(0)
-  /// Unique video seconds played per visit, summed across visits, ms.
+  /// Time the post's video played while visible, summed across visits, ms.
   videoWatchedMs Int    @default(0)
 
   @@index([lastViewedAt(sort: Desc)])

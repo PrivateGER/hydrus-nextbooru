@@ -158,6 +158,26 @@ describe("alias collapsing", () => {
     expect(lifted.find((tag) => tag.name === "mind control")?.aliases).toBeUndefined();
   });
 
+  it("shows the kept tag's own lift, not a rarer alias's, and ranks it by that", () => {
+    const skewed = tagMap([
+      [1, "1226496843208486912", 6, TagCategory.ARTIST], // rare in the library: huge lift
+      [2, "abscord", 300, TagCategory.ARTIST], // common handle: modest lift
+      [7, "other artist", 30, TagCategory.ARTIST],
+    ]);
+    const byPost2 = new Map<number, number[]>();
+    posts(6).forEach(({ postId }) => byPost2.set(postId, [1, 2]));
+    posts(8, 200).forEach(({ postId }) => byPost2.set(postId, [7]));
+    const set2 = [...posts(6), ...posts(8, 200), ...posts(20, 100)];
+    const lifted = liftTags(set2, byPost2, skewed, collectionShare(TOTAL_POSTS), { ...OPTIONS, minLift: 1 });
+    const kept = lifted.find((tag) => tag.name === "abscord")!;
+    expect(kept.aliases).toEqual(["1226496843208486912"]);
+    expect(kept.tagId).toBe(2);
+    // Its lift is abscord's (share 6/34 against 3% of the library), not the id's (~294x).
+    expect(kept.lift).toBeCloseTo((6 / 34) / 0.03, 1);
+    // Ranked by its own score: the more distinctive "other artist" now comes first.
+    expect(lifted.map((tag) => tag.name)).toEqual(["other artist", "abscord"]);
+  });
+
   it("leaves tags that only coincide on a few posts apart", () => {
     const names = liftTags(set, byPost, tags, collectionShare(TOTAL_POSTS), OPTIONS).map((tag) => tag.name);
     expect(names).toEqual(expect.arrayContaining(["rare a", "rare b"]));

@@ -77,7 +77,7 @@ export async function recordImpressions(report: ImpressionReport): Promise<numbe
 export interface DwellReport {
   /** Attentive time on the post during this visit, ms. */
   ms: number;
-  /** Unique seconds of the post's video played during this visit, ms (0 for images). */
+  /** Time the post's video played while the page was visible during this visit, ms (0 for images). */
   videoMs: number;
   /** The post was reached by paging (see ViewArrival in @/lib/views). */
   paged: boolean;
@@ -99,23 +99,38 @@ export function parseDwellReport(body: unknown): DwellReport | { error: string }
 }
 
 /**
- * Add one visit's dwell to the post's view row. The row normally exists
- * already (the view is recorded when the page is first shown); if that
- * request was lost the visit still happened, so the row is created as one
- * open or one paged arrival.
+ * Attention on a paged-onto post (or video watched) at which stopping on it
+ * counts as choosing it: one view, like an open. Paging past a post takes a
+ * second or two; staying ten seconds is interest, and without this a long
+ * look at a page in a set or the reader would never count for the feed.
+ */
+export const PAGED_INTEREST_MS = 10_000;
+
+/**
+ * Add one visit's dwell to the post's view row.
+ *
+ * Only the view beacon counts arrivals, so the two requests can land in
+ * either order: if the dwell arrives first it creates the row with no views,
+ * and the view beacon then adds the one view. (A view beacon that is lost
+ * entirely loses that view; the visit's dwell is still kept.) The one
+ * exception is a paged visit with PAGED_INTEREST_MS of attention or video,
+ * which adds a view of its own and refreshes lastViewedAt.
  */
 export async function recordDwell(postId: number, report: DwellReport): Promise<void> {
   const pagedMs = report.paged ? report.ms : 0;
   const pagedVisits = report.paged ? 1 : 0;
-  const views = report.paged ? 0 : 1;
+  const promoted =
+    report.paged && (report.ms >= PAGED_INTEREST_MS || report.videoMs >= PAGED_INTEREST_MS) ? 1 : 0;
   await prisma.$executeRaw`
     INSERT INTO "PostView" (
-      "postId", "viewCount", "pagedViewCount", "dwellMs", "maxDwellMs", "dwellVisits",
+      "postId", "viewCount", "dwellMs", "maxDwellMs", "dwellVisits",
       "pagedDwellMs", "pagedDwellVisits", "videoWatchedMs"
     )
-    VALUES (${postId}, ${views}, ${pagedVisits}, ${report.ms}, ${report.ms}, 1, ${pagedMs}, ${pagedVisits}, ${report.videoMs})
+    VALUES (${postId}, ${promoted}, ${report.ms}, ${report.ms}, 1, ${pagedMs}, ${pagedVisits}, ${report.videoMs})
     ON CONFLICT ("postId") DO UPDATE
-      SET "dwellMs" = LEAST("PostView"."dwellMs"::bigint + EXCLUDED."dwellMs", 2147483647)::int,
+      SET "viewCount" = "PostView"."viewCount" + EXCLUDED."viewCount",
+          "lastViewedAt" = CASE WHEN EXCLUDED."viewCount" > 0 THEN CURRENT_TIMESTAMP ELSE "PostView"."lastViewedAt" END,
+          "dwellMs" = LEAST("PostView"."dwellMs"::bigint + EXCLUDED."dwellMs", 2147483647)::int,
           "maxDwellMs" = GREATEST("PostView"."maxDwellMs", EXCLUDED."maxDwellMs"),
           "dwellVisits" = "PostView"."dwellVisits" + 1,
           "pagedDwellMs" = LEAST("PostView"."pagedDwellMs"::bigint + EXCLUDED."pagedDwellMs", 2147483647)::int,
