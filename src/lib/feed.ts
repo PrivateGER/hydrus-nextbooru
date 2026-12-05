@@ -238,7 +238,8 @@ export interface SeedContribution {
 }
 
 const DAY_MS = 86_400_000;
-const SIGNAL_COLLAPSE_OVERFETCH = 4;
+/** Views fetched per view seed, so group collapse still leaves enough. */
+export const SIGNAL_COLLAPSE_OVERFETCH = 4;
 const FALLBACK_FAVORITE_COUNT = 90;
 const FALLBACK_NEIGHBOR_COUNT = 20;
 const SEED_SAMPLE_BUCKET_MS = 3_600_000;
@@ -989,7 +990,56 @@ async function retrieveFromMembers(
   return { baseline, candidatesByCluster };
 }
 
-function embeddingConfigKey(config: EmbeddingConfig): string {
+/**
+ * Turn raw favorite and view signals into the weighted taste members the
+ * model is fitted to: both lists collapsed by post group (a favorite claims
+ * its group before any view does), the newest `maxTasteMembers` favorites at
+ * their recency weight, then the strongest views in whatever capacity is left.
+ * `favorites` must be newest first; `views` most recently viewed first.
+ *
+ * Shared with the taste profile (@/lib/taste-profile) so it explains the
+ * same members the feed ranks from.
+ */
+export function selectTasteMembers(
+  favorites: readonly FavoriteSeedInput[],
+  views: readonly ViewSeedInput[],
+  signalGroupsByPostId: ReadonlyMap<number, number[]>,
+  now: Date,
+  config: FeedConfig
+): { collapsedFavorites: FavoriteSeedInput[]; members: TasteMember[] } {
+  const seenPositiveGroups = new Set<number>();
+  const collapsedFavorites = collapseSignalsByGroup(
+    favorites,
+    signalGroupsByPostId,
+    seenPositiveGroups
+  );
+  const collapsedViews = collapseSignalsByGroup(
+    views,
+    signalGroupsByPostId,
+    seenPositiveGroups
+  );
+  const favoriteMembers: TasteMember[] = collapsedFavorites
+    .slice(0, config.maxTasteMembers)
+    .map((favorite) => ({
+      postId: favorite.postId,
+      weight: seedWeight(favorite.favoritedAt, now, config.recencyHalfLifeDays),
+      kind: "favorite",
+    }));
+  const remainingMemberCapacity = Math.max(
+    0,
+    config.maxTasteMembers - favoriteMembers.length
+  );
+  const viewMembers: TasteMember[] = selectViewSeeds(collapsedViews, now, config)
+    .slice(0, remainingMemberCapacity)
+    .map((view) => ({
+      postId: view.postId,
+      weight: view.weight,
+      kind: "view",
+    }));
+  return { collapsedFavorites, members: [...favoriteMembers, ...viewMembers] };
+}
+
+export function embeddingConfigKey(config: EmbeddingConfig): string {
   return [
     config.baseUrl,
     config.model,
@@ -998,7 +1048,7 @@ function embeddingConfigKey(config: EmbeddingConfig): string {
   ].join("|");
 }
 
-async function resolveEmbeddingConfig(): Promise<{
+export async function resolveEmbeddingConfig(): Promise<{
   config: EmbeddingConfig | null;
   failed: boolean;
 }> {
@@ -1134,7 +1184,8 @@ async function buildFeedUnsafe(
     }),
     prisma.feedDismissal.findMany({ select: { postId: true } }),
     prisma.postView.findMany({
-      where: { post: { favorite: { is: null }, feedDismissal: { is: null } } },
+      // viewCount 0: only ever paged onto (see @/lib/views), never chosen.
+      where: { viewCount: { gt: 0 }, post: { favorite: { is: null }, feedDismissal: { is: null } } },
       orderBy: { lastViewedAt: "desc" },
       take: baseConfig.viewSeedCount * SIGNAL_COLLAPSE_OVERFETCH,
       select: {
@@ -1175,39 +1226,13 @@ async function buildFeedUnsafe(
     if (existing) existing.push(groupId);
     else signalGroupsByPostId.set(postId, [groupId]);
   }
-  const seenPositiveGroups = new Set<number>();
-  const collapsedFavorites = collapseSignalsByGroup(
+  const { collapsedFavorites, members } = selectTasteMembers(
     favoriteInputs,
-    signalGroupsByPostId,
-    seenPositiveGroups
-  );
-  const collapsedViews = collapseSignalsByGroup(
     viewInputs,
     signalGroupsByPostId,
-    seenPositiveGroups
-  );
-  const modelFavorites = collapsedFavorites.slice(0, config.maxTasteMembers);
-  const favoriteMembers: TasteMember[] = modelFavorites.map((favorite) => ({
-    postId: favorite.postId,
-    weight: seedWeight(favorite.favoritedAt, now, config.recencyHalfLifeDays),
-    kind: "favorite",
-  }));
-  const remainingMemberCapacity = Math.max(
-    0,
-    config.maxTasteMembers - favoriteMembers.length
-  );
-  const viewMembers: TasteMember[] = selectViewSeeds(
-    collapsedViews,
     now,
     config
-  )
-    .slice(0, remainingMemberCapacity)
-    .map((view) => ({
-      postId: view.postId,
-      weight: view.weight,
-      kind: "view",
-    }));
-  const members = [...favoriteMembers, ...viewMembers];
+  );
 
   const excludedGroupSiblingsPromise = prisma.postGroup.findMany({
     where: {

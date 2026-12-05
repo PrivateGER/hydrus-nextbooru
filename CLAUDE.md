@@ -126,5 +126,11 @@ under a multi-worker or multi-replica deployment:
   delete+insert transaction, so concurrent feed builds are safe but may
   duplicate compute.
 
+- **Taste profile refresh** (`src/lib/taste-profile.ts`): the background
+  scheduler (started from `src/instrumentation.ts`) and the in-flight guard
+  that coalesces concurrent recomputes are per-process. With N processes each
+  runs its own refresh loop; snapshots are append-only rows, so this only
+  duplicates work (and stores extra snapshots, pruned to the newest 20).
+
 If/when moving to multi-process, these need a shared coordination layer
 (distributed lock / shared cache) rather than in-memory state.

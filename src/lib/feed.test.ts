@@ -688,6 +688,7 @@ describe("member and retrieval pipeline behavior", () => {
     expect(members[1].weight).toBeCloseTo(0.5);
     expect(members[2].weight).toBeCloseTo(TEST_CONFIG.viewWeightCap / 2);
     expect(mocks.viewFindMany.mock.calls[0][0].where).toEqual({
+      viewCount: { gt: 0 },
       post: { favorite: { is: null }, feedDismissal: { is: null } },
     });
     fitSpy.mockRestore();

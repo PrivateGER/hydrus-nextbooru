@@ -263,6 +263,7 @@ async function HomePageContent({ searchParams }: { searchParams: Promise<{ page?
               navigation context — the post page's prev/next follow it. */}
           <PostGrid
             posts={posts}
+            impressionSurface="gallery"
             postHrefQuery={galleryContextQuery({
               sort,
               ...(sort === "random" && { seed }),

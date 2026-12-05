@@ -191,7 +191,7 @@ function TagTreeContent() {
 
           {/* Posts grid */}
           {!isLoadingPosts && posts.length > 0 && (
-            <PostGrid posts={posts} />
+            <PostGrid posts={posts} impressionSurface="tree" />
           )}
 
           {/* No results */}

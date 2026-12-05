@@ -384,6 +384,7 @@ async function SearchPageContent({ searchParams }: { searchParams: Promise<Searc
                 ranked per-request and can't be replayed, so they get none. */}
             <PostGrid
               posts={posts}
+              impressionSurface="search"
               postHrefQuery={
                 !isSemanticSearch && tags.length > 0
                   ? searchContextQuery({ tags, page })

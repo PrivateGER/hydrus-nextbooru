@@ -10,5 +10,7 @@ export async function register() {
   if (process.env.NEXT_RUNTIME === "nodejs") {
     const { warmFeedCache } = await import("@/lib/feed");
     warmFeedCache();
+    const { startTasteProfileScheduler } = await import("@/lib/taste-profile");
+    startTasteProfileScheduler();
   }
 }
