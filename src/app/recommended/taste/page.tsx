@@ -1,0 +1,264 @@
+import { Suspense } from "react";
+import type { Metadata } from "next";
+import Link from "next/link";
+import { connection } from "next/server";
+import { ChartPieIcon, FilmIcon, HeartIcon, NoSymbolIcon } from "@heroicons/react/24/outline";
+import { TagCategory } from "@/generated/prisma/enums";
+import { prisma } from "@/lib/db";
+import { postCardSelect } from "@/lib/post-select";
+import { getLatestTasteProfile } from "@/lib/taste-profile";
+import type { TagLift, TasteProfileCluster } from "@/lib/taste-analysis";
+import { Filmstrip } from "@/components/filmstrip";
+import { ThumbnailCard } from "@/components/thumbnail-card";
+import { TagLiftList } from "@/components/taste/tag-lift-list";
+import { TasteProfileRefresh } from "@/components/taste/taste-profile-refresh";
+
+export const metadata: Metadata = {
+  title: "Your taste · For You - Booru",
+  description: "What the For You feed has learned from your favorites",
+};
+
+const CATEGORY_ORDER: { category: TagCategory; label: string }[] = [
+  { category: TagCategory.ARTIST, label: "Artists" },
+  { category: TagCategory.COPYRIGHT, label: "Series" },
+  { category: TagCategory.CHARACTER, label: "Characters" },
+  { category: TagCategory.GENERAL, label: "Tags" },
+  { category: TagCategory.META, label: "Meta" },
+];
+const OVERALL_TAGS_PER_CATEGORY = 10;
+const CLUSTER_LABEL_TAGS = 3;
+
+type PostCard = Awaited<ReturnType<typeof loadPosts>>[number];
+
+async function loadPosts(ids: number[]) {
+  if (ids.length === 0) return [];
+  return prisma.post.findMany({ where: { id: { in: ids } }, select: postCardSelect });
+}
+
+function formatAge(date: Date, now: number): string {
+  const minutes = Math.max(0, Math.round((now - date.getTime()) / 60_000));
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} minute${minutes === 1 ? "" : "s"} ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 48) return `${hours} hour${hours === 1 ? "" : "s"} ago`;
+  const days = Math.round(hours / 24);
+  return `${days} days ago`;
+}
+
+function clusterLabel(cluster: TasteProfileCluster): string {
+  const names = cluster.tags.slice(0, CLUSTER_LABEL_TAGS).map((tag) => tag.name.replace(/_/g, " "));
+  return names.length > 0 ? names.join(" · ") : "Untagged mix";
+}
+
+function plural(count: number, noun: string): string {
+  return `${count.toLocaleString()} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+function ClusterCard({
+  cluster,
+  rank,
+  postsById,
+}: {
+  cluster: TasteProfileCluster;
+  rank: number;
+  postsById: ReadonlyMap<number, PostCard>;
+}) {
+  const percent = Math.max(1, Math.round(cluster.share * 100));
+  const exemplars = cluster.exemplarPostIds
+    .map((id) => postsById.get(id))
+    .filter((post): post is PostCard => post !== undefined);
+  return (
+    <section className="space-y-3 rounded-lg border border-zinc-200 bg-white p-4 dark:border-transparent dark:bg-zinc-800">
+      <header className="space-y-2">
+        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+          <span className="text-sm font-semibold tabular-nums text-zinc-400 dark:text-zinc-500">#{rank}</span>
+          <h3 className="min-w-0 flex-1 text-lg font-semibold">{clusterLabel(cluster)}</h3>
+          <span className="text-sm font-semibold tabular-nums">{percent}%</span>
+        </div>
+        <div className="h-1.5 overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-700" aria-hidden>
+          <div className="h-full rounded-full bg-pink-500" style={{ width: `${percent}%` }} />
+        </div>
+        <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-zinc-500 dark:text-zinc-400">
+          <span>
+            {plural(cluster.memberCount, "post")}, {plural(cluster.favoriteCount, "favorite")}
+          </span>
+          {cluster.videoShare >= 0.5 && (
+            <span className="inline-flex items-center gap-1">
+              <FilmIcon className="h-4 w-4" />
+              {Math.round(cluster.videoShare * 100)}% videos
+            </span>
+          )}
+        </p>
+      </header>
+      {exemplars.length > 0 && (
+        <Filmstrip gradientColorLight="rgb(255 255 255)" scrollAmount={240}>
+          {exemplars.map((post) => (
+            <Link
+              key={post.hash}
+              href={`/post/${post.hash}`}
+              className="shrink-0 snap-start rounded-lg bg-zinc-300 shadow-md transition-all duration-200 hover:scale-[1.02] hover:ring-2 hover:ring-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:bg-zinc-700"
+            >
+              <ThumbnailCard
+                hash={post.hash}
+                width={post.width}
+                height={post.height}
+                blurhash={post.blurhash}
+                mimeType={post.mimeType}
+                heightClass="h-32"
+                className="rounded-lg"
+              />
+            </Link>
+          ))}
+        </Filmstrip>
+      )}
+      <TagLiftList tags={cluster.tags} setLabel="this group's posts" />
+    </section>
+  );
+}
+
+function OverallTags({ tags }: { tags: readonly TagLift[] }) {
+  const groups = CATEGORY_ORDER.map(({ category, label }) => ({
+    label,
+    tags: tags.filter((tag) => tag.category === category).slice(0, OVERALL_TAGS_PER_CATEGORY),
+  })).filter((group) => group.tags.length > 0);
+  if (groups.length === 0) return null;
+  return (
+    <section className="space-y-3 rounded-lg border border-zinc-200 bg-white p-4 dark:border-transparent dark:bg-zinc-800">
+      <h2 className="flex items-center gap-2 text-lg font-semibold">
+        <HeartIcon className="h-5 w-5 text-pink-500" />
+        Overall
+      </h2>
+      <p className="text-sm text-zinc-500 dark:text-zinc-400">
+        Tags far more common in what you like than in the whole library. The number is how many
+        times as often.
+      </p>
+      <div className="space-y-3">
+        {groups.map((group) => (
+          <div key={group.label} className="space-y-1.5">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+              {group.label}
+            </h3>
+            <TagLiftList tags={group.tags} setLabel="what you like" />
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+/** Everything the page shows, read once per request. */
+async function loadTasteView() {
+  await connection();
+  const snapshot = await getLatestTasteProfile();
+  if (!snapshot) return null;
+  const exemplarIds = [...new Set(snapshot.data.clusters.flatMap((cluster) => cluster.exemplarPostIds))];
+  const posts = await loadPosts(exemplarIds);
+  return {
+    snapshot,
+    postsById: new Map(posts.map((post) => [post.id, post])),
+    age: formatAge(snapshot.computedAt, Date.now()),
+  };
+}
+
+async function TasteContent() {
+  const view = await loadTasteView();
+
+  if (!view) {
+    return (
+      <div className="flex flex-col items-center justify-center gap-3 py-20 text-center text-zinc-500 dark:text-zinc-400">
+        <ChartPieIcon className="h-10 w-10" />
+        <p className="text-lg font-medium">Analysing your taste…</p>
+        <p className="max-w-md text-sm">
+          This runs in the background and can take a little while on a large library. The page
+          updates when it is ready.
+        </p>
+        <TasteProfileRefresh auto />
+      </div>
+    );
+  }
+
+  const { snapshot, postsById, age } = view;
+  const { data } = snapshot;
+  if (data.memberCount === 0) {
+    return (
+      <div className="flex flex-col items-center justify-center gap-3 py-20 text-zinc-500 dark:text-zinc-400">
+        <HeartIcon className="h-10 w-10" />
+        <p className="text-lg font-medium">Nothing to analyse yet</p>
+        <p className="text-sm">Favorite some posts and your taste profile will show up here.</p>
+        <Link href="/" className="text-sm font-medium text-blue-600 hover:underline dark:text-blue-400">
+          Browse the gallery
+        </Link>
+      </div>
+    );
+  }
+
+
+  return (
+    <div className="space-y-6">
+      <header className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <ChartPieIcon className="h-6 w-6 shrink-0 text-zinc-500 dark:text-zinc-400" />
+        <div className="min-w-0 flex-1">
+          <h1 className="text-2xl font-bold">Your taste</h1>
+          <p className="text-sm text-zinc-500 dark:text-zinc-400">
+            From {plural(data.favoriteCount, "favorite")}
+            {data.viewCount > 0 ? ` and ${plural(data.viewCount, "recent view")}` : ""}, recent ones
+            counting more · updated {age}
+          </p>
+        </div>
+        <TasteProfileRefresh />
+      </header>
+
+      <OverallTags tags={data.overall} />
+
+      {data.clusters.length > 0 ? (
+        <div className="space-y-3">
+          <div>
+            <h2 className="text-lg font-semibold">What it is made of</h2>
+            <p className="text-sm text-zinc-500 dark:text-zinc-400">
+              Your favorites grouped by how they look. The percentage is each group&apos;s share of
+              your taste, which is also roughly its share of the For You feed.
+            </p>
+          </div>
+          {data.clusters.map((cluster, index) => (
+            <ClusterCard key={index} cluster={cluster} rank={index + 1} postsById={postsById} />
+          ))}
+        </div>
+      ) : (
+        <p className="rounded-lg border border-dashed border-zinc-300 p-4 text-sm text-zinc-500 dark:border-zinc-700 dark:text-zinc-400">
+          Visual groups need image embeddings, and none of your favorites has one yet. Enable
+          embeddings in the admin panel to see them.
+        </p>
+      )}
+
+      {data.avoided.length > 0 && (
+        <section className="space-y-3 rounded-lg border border-zinc-200 bg-white p-4 dark:border-transparent dark:bg-zinc-800">
+          <h2 className="flex items-center gap-2 text-lg font-semibold">
+            <NoSymbolIcon className="h-5 w-5 text-zinc-500" />
+            Less of this
+          </h2>
+          <p className="text-sm text-zinc-500 dark:text-zinc-400">
+            Tags much more common in the {plural(data.dismissalCount, "post")} you marked not
+            interested than in what you like.
+          </p>
+          <TagLiftList tags={data.avoided} setLabel="your dismissals" />
+        </section>
+      )}
+    </div>
+  );
+}
+
+export default function TastePage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="space-y-4">
+          <div className="h-10 w-48 animate-pulse rounded bg-zinc-200 dark:bg-zinc-800" />
+          <div className="h-40 animate-pulse rounded-lg bg-zinc-200 dark:bg-zinc-800" />
+          <div className="h-64 animate-pulse rounded-lg bg-zinc-200 dark:bg-zinc-800" />
+        </div>
+      }
+    >
+      <TasteContent />
+    </Suspense>
+  );
+}

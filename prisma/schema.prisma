@@ -455,6 +455,24 @@ enum FeedSwipeAction {
   SKIP
 }
 
+/// Background-computed explanation of the "For You" taste model
+/// (@/lib/taste-profile): the feed's taste members clustered and mapped back
+/// to tags and example posts. The newest row is shown; a few older ones are
+/// kept as history.
+model TasteProfile {
+  id           Int      @id @default(autoincrement())
+  computedAt   DateTime @default(now())
+  durationMs   Int
+  /// Fingerprint of the favorites, dismissals and embedding config it was built from.
+  signalKey    String
+  /// Embedding config the clusters were fitted in; null when embeddings are off.
+  embeddingKey String?
+  /// Cluster centroids as little-endian float32 rows, to warm-start the next fit.
+  centroids    Bytes?
+  /// Versioned profile payload (TasteProfileData in @/lib/taste-profile).
+  data         Json
+}
+
 // Implicit engagement signal: opening a post's detail page records a view.
 // A weak, recency-decayed positive signal for the "For You" feed — repeated
 // views of the same post read as stronger interest (viewCount). Recorded

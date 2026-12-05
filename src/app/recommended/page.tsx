@@ -1,7 +1,7 @@
 import { Suspense } from "react";
 import type { Metadata } from "next";
 import Link from "next/link";
-import { HeartIcon, RectangleStackIcon, SparklesIcon } from "@heroicons/react/24/outline";
+import { ChartPieIcon, HeartIcon, RectangleStackIcon, SparklesIcon } from "@heroicons/react/24/outline";
 import { getFeedPage } from "@/lib/feed";
 import { sanitizePositiveInt, MAX_PAGE } from "@/lib/search";
 import { FeedGrid } from "@/components/feed-grid";
@@ -54,6 +54,13 @@ async function RecommendedContent({ searchParams }: RecommendedPageProps) {
             {totalCount} recommendation{totalCount === 1 ? "" : "s"}
           </p>
         </div>
+        <Link
+          href="/recommended/taste"
+          className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-zinc-300 px-3 py-2 text-sm font-semibold text-zinc-700 transition hover:bg-zinc-100 active:scale-95 dark:border-zinc-600 dark:text-zinc-200 dark:hover:bg-zinc-800"
+        >
+          <ChartPieIcon className="h-4 w-4" />
+          Taste
+        </Link>
         <Link
           href="/recommended/swipe"
           className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-pink-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-pink-500 active:scale-95"

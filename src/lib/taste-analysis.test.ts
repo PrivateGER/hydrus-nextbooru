@@ -1,0 +1,329 @@
+import { describe, expect, it } from "vitest";
+import { TagCategory } from "@/generated/prisma/enums";
+import { fitTasteModel, normalizeRows, type TasteMember } from "./taste";
+import {
+  collectionShare,
+  groupLookalikes,
+  higherShare,
+  liftTags,
+  packCentroids,
+  summarizeClusters,
+  tagShares,
+  unpackCentroids,
+  type TagInfo,
+  type TagLiftOptions,
+} from "./taste-analysis";
+
+const TOTAL_POSTS = 10_000;
+const OPTIONS: TagLiftOptions = { limit: 10, minCount: 2, minLift: 1.5, prior: 0 };
+
+function tagMap(entries: [number, string, number, TagCategory?][]): Map<number, TagInfo> {
+  return new Map(
+    entries.map(([id, name, postCount, category]) => [
+      id,
+      { id, name, postCount, category: category ?? TagCategory.GENERAL },
+    ]),
+  );
+}
+
+function posts(count: number, startId = 1, weight = 1) {
+  return Array.from({ length: count }, (_, index) => ({ postId: startId + index, weight }));
+}
+
+describe("liftTags", () => {
+  // 10 liked posts. "artist x" is on 6 of them and rare in the library;
+  // "1girl" is on all 10 but also on 70% of the library; "one off" is on one.
+  const tags = tagMap([
+    [1, "artist x", 20, TagCategory.ARTIST],
+    [2, "1girl", 7000],
+    [3, "one off", 5],
+    [4, "glasses", 400],
+  ]);
+  const tagIdsByPost = new Map<number, number[]>(
+    posts(10).map(({ postId }) => [
+      postId,
+      [2, ...(postId <= 6 ? [1] : []), ...(postId === 1 ? [3] : []), ...(postId >= 8 ? [4] : [])],
+    ]),
+  );
+
+  it("ranks a tag that is both common in the set and rare in the library first", () => {
+    const lifted = liftTags(posts(10), tagIdsByPost, tags, collectionShare(TOTAL_POSTS), OPTIONS);
+
+    expect(lifted.map((tag) => tag.name)).toEqual(["artist x", "glasses"]);
+    expect(lifted[0]).toMatchObject({ tagId: 1, category: TagCategory.ARTIST, count: 6, share: 0.6 });
+    expect(lifted[0].lift).toBeCloseTo(0.6 / 0.002);
+  });
+
+  it("drops a ubiquitous tag (lift ~1) and a tag on fewer than minCount posts", () => {
+    const names = liftTags(posts(10), tagIdsByPost, tags, collectionShare(TOTAL_POSTS), OPTIONS).map(
+      (tag) => tag.name,
+    );
+    expect(names).not.toContain("1girl");
+    expect(names).not.toContain("one off");
+    const withOneOffs = liftTags(posts(10), tagIdsByPost, tags, collectionShare(TOTAL_POSTS), {
+      ...OPTIONS,
+      minCount: 1,
+    }).map((tag) => tag.name);
+    expect(withOneOffs).toContain("one off");
+  });
+
+  it("weights posts: a tag carried only by near-zero-weight posts does not register", () => {
+    const full = liftTags(posts(10), tagIdsByPost, tags, collectionShare(TOTAL_POSTS), OPTIONS);
+    expect(full.find((tag) => tag.name === "glasses")).toMatchObject({ count: 3, share: 0.3 });
+
+    const weighted = posts(10).map((post) => ({ ...post, weight: post.postId >= 8 ? 0.01 : 1 }));
+    const lifted = liftTags(weighted, tagIdsByPost, tags, collectionShare(TOTAL_POSTS), OPTIONS);
+    expect(lifted.map((tag) => tag.name)).toEqual(["artist x"]);
+  });
+
+  it("damps small sets with the prior so 3 of 3 does not outrank 50 of 60", () => {
+    // Both tags have the same library rate (1%).
+    const sameRate = tagMap([[1, "tag", 100]]);
+    const byPost = new Map<number, number[]>();
+    posts(3).forEach(({ postId }) => byPost.set(postId, [1]));
+    posts(60, 100).forEach(({ postId }) => byPost.set(postId, postId < 150 ? [1] : []));
+    const lift = (set: { postId: number; weight: number }[], prior: number) =>
+      liftTags(set, byPost, sameRate, collectionShare(TOTAL_POSTS), { ...OPTIONS, prior })[0].lift;
+
+    expect(lift(posts(3), 0)).toBeGreaterThan(lift(posts(60, 100), 0));
+    expect(lift(posts(60, 100), 10)).toBeGreaterThan(lift(posts(3), 10));
+  });
+
+  it("counts a tag once per post and a post once per set", () => {
+    const byPost = new Map<number, number[]>([
+      [1, [1, 1, 1]],
+      [2, [1]],
+    ]);
+    const lifted = liftTags(
+      [...posts(2), { postId: 1, weight: 1 }],
+      byPost,
+      tagMap([[1, "repeated", 10]]),
+      collectionShare(TOTAL_POSTS),
+      OPTIONS,
+    );
+    expect(lifted).toHaveLength(1);
+    expect(lifted[0]).toMatchObject({ count: 2, share: 1 });
+  });
+
+  it("returns nothing for an empty or weightless set and skips tags without info", () => {
+    expect(liftTags([], tagIdsByPost, tags, collectionShare(TOTAL_POSTS), OPTIONS)).toEqual([]);
+    expect(liftTags(posts(10, 1, 0), tagIdsByPost, tags, collectionShare(TOTAL_POSTS), OPTIONS)).toEqual([]);
+    const unknown = new Map<number, number[]>(posts(3).map(({ postId }) => [postId, [99]]));
+    expect(liftTags(posts(3), unknown, tags, collectionShare(TOTAL_POSTS), OPTIONS)).toEqual([]);
+  });
+
+  it("survives a zero reference rate (stale tag counts) without an infinite lift", () => {
+    const lifted = liftTags(
+      posts(3),
+      new Map(posts(3).map(({ postId }) => [postId, [1]])),
+      tagMap([[1, "fresh tag", 0]]),
+      collectionShare(TOTAL_POSTS),
+      OPTIONS,
+    );
+    expect(Number.isFinite(lifted[0].lift)).toBe(true);
+  });
+
+  it("respects limit", () => {
+    expect(
+      liftTags(posts(10), tagIdsByPost, tags, collectionShare(TOTAL_POSTS), { ...OPTIONS, limit: 1 }),
+    ).toHaveLength(1);
+  });
+});
+
+describe("higherShare", () => {
+  it("contrasts dismissals with what is liked, so a liked tag is not reported as avoided", () => {
+    const tags = tagMap([
+      [1, "liked artist", 50, TagCategory.ARTIST],
+      [2, "gore", 50],
+    ]);
+    const liked = posts(20);
+    const dismissed = posts(5, 100);
+    const byPost = new Map<number, number[]>();
+    liked.forEach(({ postId }) => byPost.set(postId, [1]));
+    dismissed.forEach(({ postId }) => byPost.set(postId, [1, 2]));
+
+    const againstLibrary = liftTags(dismissed, byPost, tags, collectionShare(TOTAL_POSTS), OPTIONS);
+    expect(againstLibrary.map((tag) => tag.name).sort()).toEqual(["gore", "liked artist"]);
+
+    const reference = higherShare(tagShares(liked, byPost), collectionShare(TOTAL_POSTS));
+    const againstLikes = liftTags(dismissed, byPost, tags, reference, OPTIONS);
+    expect(againstLikes.map((tag) => tag.name)).toEqual(["gore"]);
+  });
+
+  it("falls back to the collection rate for a tag the reference lacks", () => {
+    const collection = collectionShare(TOTAL_POSTS);
+    const reference = higherShare({ shareByTag: new Map([[2, 0.5]]) }, collection);
+    const tag = { id: 1, name: "x", category: TagCategory.GENERAL, postCount: 100 };
+    expect(reference(tag)).toBe(collection(tag));
+    expect(reference({ ...tag, id: 2 })).toBe(0.5);
+  });
+});
+
+describe("summarizeClusters", () => {
+  const dimensions = 4;
+  // Cluster A (axis 0): two favorites and a heavy view; cluster B (axis 1): one favorite, videos.
+  const members: TasteMember[] = [
+    { postId: 1, weight: 1, kind: "favorite" },
+    { postId: 2, weight: 1, kind: "favorite" },
+    { postId: 3, weight: 0.35, kind: "view" },
+    { postId: 4, weight: 0.5, kind: "favorite" },
+    { postId: 5, weight: 0.2, kind: "view" },
+  ];
+  const vectors = normalizeRows(
+    new Float32Array([
+      1, 0.3, 0, 0,
+      1, 0.05, 0, 0,
+      1, 0, 0, 0,
+      0, 1, 0, 0,
+      0.1, 1, 0, 0,
+    ]),
+    dimensions,
+  );
+  const model = fitTasteModel(
+    members,
+    vectors,
+    dimensions,
+    { clusterCount: 2, minClusterSize: 1, maxIterations: 10 },
+    1,
+    normalizeRows(new Float32Array([1, 0, 0, 0, 0, 1, 0, 0]), dimensions),
+  );
+  const tags = tagMap([
+    [10, "maid", 10],
+    [20, "cosplay", 10],
+  ]);
+  const tagIdsByPost = new Map<number, number[]>([
+    [1, [10]],
+    [2, [10]],
+    [3, [10]],
+    [4, [20]],
+    [5, [20]],
+  ]);
+  const isVideo = new Map([
+    [4, true],
+    [5, true],
+  ]);
+
+  const summaries = summarizeClusters(
+    model,
+    members,
+    vectors,
+    tagIdsByPost,
+    tags,
+    isVideo,
+    collectionShare(TOTAL_POSTS),
+    { exemplarCount: 2, tags: OPTIONS, mergeOverlap: 0.5, mergeTopTags: 5 },
+  );
+
+  it("orders clusters heaviest first with shares of the total weight", () => {
+    expect(summaries).toHaveLength(2);
+    expect(summaries[0].share).toBeCloseTo(2.35 / 3.05);
+    expect(summaries[1].share).toBeCloseTo(0.7 / 3.05);
+    expect(summaries[0]).toMatchObject({ memberCount: 3, favoriteCount: 2, videoShare: 0 });
+    expect(summaries[1]).toMatchObject({ memberCount: 2, favoriteCount: 1, videoShare: 1 });
+  });
+
+  it("picks favorites nearest the centroid as exemplars before any view", () => {
+    // Post 3 (a view) sits exactly on cluster A's axis but favorites come first.
+    expect(summaries[0].exemplarPostIds).toEqual([2, 1]);
+    expect(summaries[1].exemplarPostIds).toEqual([4, 5]);
+  });
+
+  it("maps each cluster back to its own tags", () => {
+    expect(summaries[0].tags.map((tag) => tag.name)).toEqual(["maid"]);
+    expect(summaries[1].tags.map((tag) => tag.name)).toEqual(["cosplay"]);
+  });
+});
+
+describe("merging look-alike clusters", () => {
+  const dimensions = 3;
+  // Three directions; the first two carry the same tags (one theme split in two).
+  const members: TasteMember[] = [1, 2, 3, 4, 5, 6].map((postId) => ({
+    postId,
+    weight: 1,
+    kind: "favorite",
+  }));
+  const vectors = normalizeRows(
+    new Float32Array([1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1]),
+    dimensions,
+  );
+  const model = fitTasteModel(
+    members,
+    vectors,
+    dimensions,
+    { clusterCount: 3, minClusterSize: 1, maxIterations: 5 },
+    1,
+    new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]),
+  );
+  const tags = tagMap([
+    [10, "maid", 10],
+    [11, "apron", 10],
+    [20, "mecha", 10],
+  ]);
+  const tagIdsByPost = new Map<number, number[]>([
+    [1, [10, 11]],
+    [2, [10, 11]],
+    [3, [10, 11]],
+    [4, [10, 11]],
+    [5, [20]],
+    [6, [20]],
+  ]);
+  const summarize = (mergeOverlap: number) =>
+    summarizeClusters(model, members, vectors, tagIdsByPost, tags, new Map(), collectionShare(TOTAL_POSTS), {
+      exemplarCount: 8,
+      tags: OPTIONS,
+      mergeOverlap,
+      mergeTopTags: 5,
+    });
+
+  it("shows clusters that read the same as one theme with the combined share and members", () => {
+    const merged = summarize(0.5);
+    expect(merged).toHaveLength(2);
+    expect(merged[0]).toMatchObject({ memberCount: 4, favoriteCount: 4 });
+    expect(merged[0].share).toBeCloseTo(4 / 6, 3);
+    expect(merged[0].exemplarPostIds.sort()).toEqual([1, 2, 3, 4]);
+    expect(merged[0].tags.map((tag) => tag.name).sort()).toEqual(["apron", "maid"]);
+    expect(merged[1].tags.map((tag) => tag.name)).toEqual(["mecha"]);
+  });
+
+  it("keeps every cluster when merging is off", () => {
+    expect(summarize(2)).toHaveLength(3);
+  });
+});
+
+describe("groupLookalikes", () => {
+  it("groups transitively by Jaccard overlap and never groups empty signatures", () => {
+    const groups = groupLookalikes(
+      [new Set([1, 2, 3]), new Set([7]), new Set([2, 3, 4]), new Set([3, 4, 5]), new Set(), new Set()],
+      0.5,
+    );
+    expect(groups).toEqual([[0, 2, 3], [1], [4], [5]]);
+  });
+});
+
+describe("packCentroids / unpackCentroids", () => {
+  it("round-trips centroids", () => {
+    const model = {
+      dimensions: 3,
+      clusters: [
+        { index: 0, centroid: new Float32Array([1, 0, 0]), memberPostIds: [], favoritePostIds: [], mass: 1 },
+        { index: 1, centroid: new Float32Array([0, 0.6, 0.8]), memberPostIds: [], favoritePostIds: [], mass: 1 },
+      ],
+    };
+    const unpacked = unpackCentroids(packCentroids(model), 3);
+    expect(Array.from(unpacked ?? [])).toEqual(Array.from(new Float32Array([1, 0, 0, 0, 0.6, 0.8])));
+  });
+
+  it("reads bytes at an unaligned offset", () => {
+    const source = new Float32Array([0.25, 0.5]);
+    const padded = new Uint8Array(9);
+    padded.set(new Uint8Array(source.buffer), 1);
+    expect(Array.from(unpackCentroids(padded.subarray(1), 2) ?? [])).toEqual([0.25, 0.5]);
+  });
+
+  it("rejects bytes that are not whole rows, empty, or non-finite", () => {
+    expect(unpackCentroids(new Uint8Array(12), 4)).toBeNull();
+    expect(unpackCentroids(new Uint8Array(0), 4)).toBeNull();
+    expect(unpackCentroids(null, 4)).toBeNull();
+    expect(unpackCentroids(new Uint8Array(new Float32Array([Number.NaN]).buffer), 1)).toBeNull();
+  });
+});
