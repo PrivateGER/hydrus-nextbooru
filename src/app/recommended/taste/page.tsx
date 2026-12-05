@@ -2,7 +2,7 @@ import { Suspense } from "react";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { connection } from "next/server";
-import { ChartPieIcon, FilmIcon, HeartIcon, NoSymbolIcon } from "@heroicons/react/24/outline";
+import { ChartPieIcon, CursorArrowRaysIcon, EyeIcon, FilmIcon, HeartIcon, NoSymbolIcon } from "@heroicons/react/24/outline";
 import { TagCategory } from "@/generated/prisma/enums";
 import { prisma } from "@/lib/db";
 import { postCardSelect } from "@/lib/post-select";
@@ -12,6 +12,9 @@ import { Filmstrip } from "@/components/filmstrip";
 import { ThumbnailCard } from "@/components/thumbnail-card";
 import { TagLiftList } from "@/components/taste/tag-lift-list";
 import { TasteProfileRefresh } from "@/components/taste/taste-profile-refresh";
+import { CollectingCard } from "@/components/taste/collecting-card";
+import { ContrastList, RateList } from "@/components/taste/rate-list";
+import type { TasteProfileData } from "@/lib/taste-profile";
 
 export const metadata: Metadata = {
   title: "Your taste · For You - Booru",
@@ -117,6 +120,121 @@ function ClusterCard({
         </Filmstrip>
       )}
       <TagLiftList tags={cluster.tags} setLabel="this group's posts" />
+      {cluster.contrast && <ClusterContrast contrast={cluster.contrast} />}
+    </section>
+  );
+}
+
+function ClusterContrast({ contrast }: { contrast: NonNullable<TasteProfileCluster["contrast"]> }) {
+  return (
+    <div className="space-y-2 border-t border-zinc-200 pt-3 dark:border-zinc-700">
+      <h4 className="text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+        Compared with similar posts you saw
+      </h4>
+      {!contrast.seen.enough ? (
+        <CollectingCard
+          needs={[{ label: "Similar posts seen and not favorited", sufficiency: contrast.seen }]}
+          hint="Grows as you browse: cards you scroll past and posts you open near this group count."
+        />
+      ) : contrast.more.length === 0 && contrast.less.length === 0 ? (
+        <p className="text-sm text-zinc-500 dark:text-zinc-400">
+          Nothing separates your favorites here from the similar posts you passed over.
+        </p>
+      ) : (
+        <div className="grid gap-3 sm:grid-cols-2">
+          {contrast.more.length > 0 && (
+            <div className="space-y-1.5">
+              <p className="text-sm text-zinc-600 dark:text-zinc-300">You pick these more</p>
+              <ContrastList
+                contrasts={contrast.more}
+                describe={(c) => `On ${Math.round(c.share * 100)}% of your favorites here, ${Math.round(c.otherShare * 100)}% of similar posts you passed over`}
+              />
+            </div>
+          )}
+          {contrast.less.length > 0 && (
+            <div className="space-y-1.5">
+              <p className="text-sm text-zinc-600 dark:text-zinc-300">You pass these over</p>
+              <ContrastList
+                contrasts={contrast.less}
+                describe={(c) => `On ${Math.round(c.share * 100)}% of your favorites here, ${Math.round(c.otherShare * 100)}% of similar posts you passed over`}
+              />
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function OpensSection({ opens }: { opens: TasteProfileData["opens"] }) {
+  const ready = opens.seen.enough && opens.opened.enough;
+  return (
+    <section className="space-y-3 rounded-lg border border-zinc-200 bg-white p-4 dark:border-transparent dark:bg-zinc-800">
+      <h2 className="flex items-center gap-2 text-lg font-semibold">
+        <CursorArrowRaysIcon className="h-5 w-5 text-sky-500" />
+        What you open
+      </h2>
+      <p className="text-sm text-zinc-500 dark:text-zinc-400">
+        Of the cards you scroll past in the gallery, search and For You, which tags you open far more or
+        less often than usual{ready ? ` (${Math.round(opens.baseRate * 100)}% of cards)` : ""}.
+      </p>
+      {!ready ? (
+        <CollectingCard
+          needs={[
+            { label: "Cards seen", sufficiency: opens.seen },
+            { label: "Posts opened from them", sufficiency: opens.opened },
+          ]}
+          hint="A card counts as seen after a second at least half on screen while you are browsing."
+        />
+      ) : (
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div className="space-y-1.5">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">Opened more</h3>
+            <RateList rates={opens.higher} baseRate={opens.baseRate} describe={(r) => `Opened ${r.hits} of ${r.total} cards seen`} />
+          </div>
+          <div className="space-y-1.5">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">Scrolled past</h3>
+            <RateList rates={opens.lower} baseRate={opens.baseRate} describe={(r) => `Opened ${r.hits} of ${r.total} cards seen`} />
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function AttentionSection({ attention }: { attention: TasteProfileData["attention"] }) {
+  const ready = attention.measured.enough && attention.longLooks.enough;
+  const seconds = Math.round(attention.longLookMs / 1000);
+  return (
+    <section className="space-y-3 rounded-lg border border-zinc-200 bg-white p-4 dark:border-transparent dark:bg-zinc-800">
+      <h2 className="flex items-center gap-2 text-lg font-semibold">
+        <EyeIcon className="h-5 w-5 text-amber-500" />
+        What holds your attention
+      </h2>
+      <p className="text-sm text-zinc-500 dark:text-zinc-400">
+        Of the posts you open, which tags get a long look ({seconds}&nbsp;s or more, or a video watched that long)
+        far more or less often than usual{ready ? ` (${Math.round(attention.baseRate * 100)}% of posts)` : ""}.
+      </p>
+      {!ready ? (
+        <CollectingCard
+          needs={[
+            { label: "Opened posts with time measured", sufficiency: attention.measured },
+            { label: "Long looks among them", sufficiency: attention.longLooks },
+          ]}
+          hint="Time only counts while the tab is visible and you are active, or a video is playing."
+        />
+      ) : (
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div className="space-y-1.5">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">Long looks</h3>
+            <RateList rates={attention.higher} baseRate={attention.baseRate} describe={(r) => `Long look at ${r.hits} of ${r.total} opened`} />
+          </div>
+          <div className="space-y-1.5">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">Quick to leave</h3>
+            <RateList rates={attention.lower} baseRate={attention.baseRate} describe={(r) => `Long look at ${r.hits} of ${r.total} opened`} />
+          </div>
+        </div>
+      )}
     </section>
   );
 }
@@ -244,6 +362,9 @@ async function TasteContent() {
           embeddings in the admin panel to see them.
         </p>
       )}
+
+      <OpensSection opens={data.opens} />
+      <AttentionSection attention={data.attention} />
 
       {data.avoided.length === 0 && data.dismissalCount > 0 && (
         <p className="text-sm text-zinc-500 dark:text-zinc-400">

@@ -256,6 +256,205 @@ export interface TasteProfileCluster {
   /** Members nearest the centroid, favorites before views. */
   exemplarPostIds: number[];
   tags: TagLift[];
+  /**
+   * The theme's members against similar-looking posts (near its centroid)
+   * that were seen and not favorited: what makes the cut within the theme.
+   * Set by @/lib/taste-profile; `seen` says whether enough such posts exist.
+   */
+  contrast?: SetContrast & { seen: Sufficiency };
+}
+
+/** Whether a section has enough data to say anything, and how far along it is. */
+export interface Sufficiency {
+  have: number;
+  need: number;
+  enough: boolean;
+}
+
+export function sufficiency(have: number, need: number): Sufficiency {
+  return { have, need, enough: have >= need };
+}
+
+export interface TagRate {
+  tagId: number;
+  name: string;
+  category: TagCategory;
+  /** Posts with the tag in the population (e.g. cards seen). */
+  total: number;
+  /** Of those, posts with the outcome (e.g. opened). */
+  hits: number;
+  /** hits / total. */
+  rate: number;
+}
+
+export interface RateContrast {
+  /** The outcome's rate over the whole population. */
+  baseRate: number;
+  /** Tags with a clearly higher rate than baseRate, strongest first. */
+  higher: TagRate[];
+  /** Tags with a clearly lower rate, strongest first. */
+  lower: TagRate[];
+}
+
+export interface RateContrastOptions {
+  /** Fewest posts with the tag in the population. */
+  minTotal: number;
+  /** Smallest |z| reported (binomial test against baseRate). */
+  minAbsZ: number;
+  limit: number;
+}
+
+/**
+ * Tags whose outcome rate differs from the population's: e.g. among cards
+ * seen, tags opened far more or less often than cards in general. Scored by
+ * the binomial z of the tag's hits against `total * baseRate`, so a tag needs
+ * both a different rate and enough posts behind it. Provenance tags and
+ * bare numeric names are skipped.
+ */
+export function contrastRates(
+  rows: readonly { tag: TagInfo; total: number; hits: number }[],
+  population: { total: number; hits: number },
+  options: RateContrastOptions,
+): RateContrast {
+  const baseRate = population.total > 0 ? population.hits / population.total : 0;
+  if (baseRate <= 0 || baseRate >= 1) return { baseRate, higher: [], lower: [] };
+  const scored: { rate: TagRate; z: number }[] = [];
+  for (const { tag, total, hits } of rows) {
+    if (total < options.minTotal || isProvenanceTag(tag.name) || isNumericTagName(tag.name)) continue;
+    const expected = total * baseRate;
+    const z = (hits - expected) / Math.sqrt(expected * (1 - baseRate));
+    if (!(Math.abs(z) >= options.minAbsZ)) continue;
+    scored.push({
+      z,
+      rate: { tagId: tag.id, name: tag.name, category: tag.category, total, hits, rate: round(hits / total) },
+    });
+  }
+  const limit = Math.max(0, options.limit);
+  return {
+    baseRate: round(baseRate),
+    higher: scored.filter((entry) => entry.z > 0).sort((a, b) => b.z - a.z).slice(0, limit).map((entry) => entry.rate),
+    lower: scored.filter((entry) => entry.z < 0).sort((a, b) => a.z - b.z).slice(0, limit).map((entry) => entry.rate),
+  };
+}
+
+export interface TagContrast {
+  tagId: number;
+  name: string;
+  category: TagCategory;
+  /** Share of the first set carrying the tag. */
+  share: number;
+  /** Share of the second set carrying it. */
+  otherShare: number;
+}
+
+export interface SetContrast {
+  /** Tags clearly more common in the first set, strongest first. */
+  more: TagContrast[];
+  /** Tags clearly less common in the first set. */
+  less: TagContrast[];
+}
+
+export interface SetContrastOptions {
+  /** Fewest posts carrying the tag across both sets. */
+  minSupport: number;
+  /** Smallest |z| reported (two-proportion test). */
+  minAbsZ: number;
+  limit: number;
+}
+
+/**
+ * Tags that separate two sets of posts, e.g. a theme's favorites against
+ * similar-looking posts that were seen and not favorited: what makes the cut
+ * within a theme, rather than what the theme is. Two-proportion z per tag;
+ * provenance tags and bare numeric names are skipped.
+ */
+export function contrastSets(
+  first: readonly number[],
+  second: readonly number[],
+  tagIdsByPost: ReadonlyMap<number, readonly number[]>,
+  tags: ReadonlyMap<number, TagInfo>,
+  options: SetContrastOptions,
+): SetContrast {
+  const firstIds = [...new Set(first)];
+  const secondIds = [...new Set(second)];
+  if (firstIds.length === 0 || secondIds.length === 0) return { more: [], less: [] };
+  const count = (ids: readonly number[]) => {
+    const counts = new Map<number, number>();
+    for (const postId of ids) {
+      for (const tagId of new Set(tagIdsByPost.get(postId) ?? [])) counts.set(tagId, (counts.get(tagId) ?? 0) + 1);
+    }
+    return counts;
+  };
+  const firstCounts = count(firstIds);
+  const secondCounts = count(secondIds);
+  const n1 = firstIds.length;
+  const n2 = secondIds.length;
+  const scored: { contrast: TagContrast; z: number }[] = [];
+  for (const tagId of new Set([...firstCounts.keys(), ...secondCounts.keys()])) {
+    const tag = tags.get(tagId);
+    if (!tag || isProvenanceTag(tag.name) || isNumericTagName(tag.name)) continue;
+    const c1 = firstCounts.get(tagId) ?? 0;
+    const c2 = secondCounts.get(tagId) ?? 0;
+    if (c1 + c2 < options.minSupport) continue;
+    const pooled = (c1 + c2) / (n1 + n2);
+    const se = Math.sqrt(pooled * (1 - pooled) * (1 / n1 + 1 / n2));
+    if (se === 0) continue;
+    const z = (c1 / n1 - c2 / n2) / se;
+    if (!(Math.abs(z) >= options.minAbsZ)) continue;
+    scored.push({
+      z,
+      contrast: { tagId, name: tag.name, category: tag.category, share: round(c1 / n1), otherShare: round(c2 / n2) },
+    });
+  }
+  const limit = Math.max(0, options.limit);
+  return {
+    more: scored.filter((entry) => entry.z > 0).sort((a, b) => b.z - a.z).slice(0, limit).map((entry) => entry.contrast),
+    less: scored.filter((entry) => entry.z < 0).sort((a, b) => a.z - b.z).slice(0, limit).map((entry) => entry.contrast),
+  };
+}
+
+/**
+ * The region of embedding space a theme's favorites occupy: their mean
+ * direction, and how close to it a post must be to count as inside (the
+ * `quantile` of the favorites' own similarities). Used to keep "similar
+ * posts" from running past the theme's edge, where they stop being
+ * look-alikes and a contrast would only restate what the theme is.
+ *
+ * Each favorite is measured against the mean of the OTHER favorites
+ * (leave-one-out). Measured against a mean that includes itself, a favorite
+ * looks closer than any new post from the same distribution would: its own
+ * noise is part of the mean. With a dozen favorites in a high-dimensional
+ * space that bias is large enough to shut out most genuine look-alikes.
+ * Null with fewer than two favorites carrying vectors.
+ */
+export function favoriteRegion(
+  postIds: readonly number[],
+  rowByPost: ReadonlyMap<number, number>,
+  vectors: Float32Array,
+  dimensions: number,
+  quantile: number,
+): { direction: Float32Array; floor: number } | null {
+  const rows = [...new Set(postIds)].map((postId) => rowByPost.get(postId)).filter((row): row is number => row !== undefined);
+  if (rows.length < 2) return null;
+  const sum = new Float64Array(dimensions);
+  for (const row of rows) {
+    for (let dimension = 0; dimension < dimensions; dimension += 1) sum[dimension] += vectors[row * dimensions + dimension];
+  }
+  const similarities = rows.map((row) => {
+    let dot = 0;
+    let norm = 0;
+    for (let dimension = 0; dimension < dimensions; dimension += 1) {
+      const value = vectors[row * dimensions + dimension];
+      const others = sum[dimension] - value;
+      dot += value * others;
+      norm += others * others;
+    }
+    return norm > 0 ? dot / Math.sqrt(norm) : 0;
+  });
+  similarities.sort((left, right) => left - right);
+  const index = Math.min(similarities.length - 1, Math.max(0, Math.floor(quantile * (similarities.length - 1))));
+  const direction = normalizeRows(Float32Array.from(sum), dimensions);
+  return { direction, floor: similarities[index] };
 }
 
 export interface ClusterSummaryOptions {
@@ -290,6 +489,33 @@ export function summarizeClusters(
   referenceShare: (tag: TagInfo) => number,
   options: ClusterSummaryOptions,
 ): TasteProfileCluster[] {
+  return summarizeClusterGroups(
+    model,
+    members,
+    vectors,
+    tagIdsByPost,
+    tags,
+    isVideoByPost,
+    referenceShare,
+    options,
+  ).map((group) => group.summary);
+}
+
+/**
+ * {@link summarizeClusters}, keeping each displayed cluster's TasteCluster
+ * (merged when look-alikes were combined) so callers can query around its
+ * centroid. Same order.
+ */
+export function summarizeClusterGroups(
+  model: TasteModel,
+  members: readonly TasteMember[],
+  vectors: Float32Array,
+  tagIdsByPost: ReadonlyMap<number, readonly number[]>,
+  tags: ReadonlyMap<number, TagInfo>,
+  isVideoByPost: ReadonlyMap<number, boolean>,
+  referenceShare: (tag: TagInfo) => number,
+  options: ClusterSummaryOptions,
+): { summary: TasteProfileCluster; cluster: TasteCluster }[] {
   const rowByPost = new Map<number, number>();
   members.forEach((member, row) => rowByPost.set(member.postId, row));
   let totalMass = 0;
@@ -303,14 +529,16 @@ export function summarizeClusters(
     first.map((summary) => new Set(summary.tags.slice(0, options.mergeTopTags).map((tag) => tag.tagId))),
     options.mergeOverlap,
   );
-  const summaries = groups.map((group) =>
-    group.length === 1 ? first[group[0]] : describe(mergeClusters(group.map((index) => model.clusters[index]), model.dimensions)),
-  );
+  const described = groups.map((group) => {
+    if (group.length === 1) return { summary: first[group[0]], cluster: model.clusters[group[0]] };
+    const cluster = mergeClusters(group.map((index) => model.clusters[index]), model.dimensions);
+    return { summary: describe(cluster), cluster };
+  });
 
-  return summaries
-    .map((summary, index) => ({ summary, index }))
-    .sort((left, right) => right.summary.share - left.summary.share || left.index - right.index)
-    .map(({ summary }) => summary);
+  return described
+    .map((entry, index) => ({ entry, index }))
+    .sort((left, right) => right.entry.summary.share - left.entry.summary.share || left.index - right.index)
+    .map(({ entry }) => entry);
 }
 
 function describeCluster(

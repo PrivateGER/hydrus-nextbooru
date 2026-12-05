@@ -211,6 +211,110 @@ describe('taste profile (Integration)', () => {
     expect(data).toMatchObject({ memberCount: 0, clusters: [], overall: [], avoided: [] });
   });
 
+  describe('engagement sections', () => {
+    /** n posts in one statement, tagged by `tagsFor(i)` (1-based), returning their ids in order. */
+    async function bulkPosts(n: number, tagsFor: (i: number) => string[]) {
+      const prisma = getTestPrisma();
+      const ids: number[] = [];
+      for (let i = 1; i <= n; i++) ids.push((await createPostWithTags(prisma, tagsFor(i))).id);
+      return ids;
+    }
+
+    it('shows progress instead of results while there is too little engagement data', async () => {
+      await seedLibrary();
+      await refreshTasteProfile();
+      const data = (await getLatestTasteProfile())!.data;
+      expect(data.opens).toMatchObject({ seen: { have: 0, enough: false }, opened: { have: 0, enough: false }, higher: [], lower: [] });
+      expect(data.attention).toMatchObject({ measured: { have: 0, enough: false }, higher: [], lower: [] });
+    });
+
+    it('finds tags opened more or less often than the cards seen around them', async () => {
+      const prisma = getTestPrisma();
+      // 400 cards seen. megumin: 40 of 60 opened; chastity: 3 of 100; the rest 37 of 240 (20% overall).
+      const ids = await bulkPosts(400, (i) => ['smile', ...(i <= 60 ? ['megumin'] : i <= 160 ? ['chastity'] : [])]);
+      await prisma.favorite.create({ data: { postId: ids[0] } });
+      await prisma.postImpression.createMany({ data: ids.map((postId) => ({ postId, surface: 'GALLERY' })) });
+      const opened = [...ids.slice(0, 40), ...ids.slice(60, 63), ...ids.slice(160, 197)];
+      await prisma.postView.createMany({ data: opened.map((postId) => ({ postId })) });
+      // Paged-only arrivals are not opens.
+      await prisma.postView.createMany({ data: ids.slice(300, 340).map((postId) => ({ postId, viewCount: 0, pagedViewCount: 1 })) });
+
+      await refreshTasteProfile({ force: true });
+      const { opens } = (await getLatestTasteProfile())!.data;
+      expect(opens.seen).toMatchObject({ have: 400, enough: true });
+      expect(opens.opened).toMatchObject({ have: 80, enough: true });
+      expect(opens.baseRate).toBe(0.2);
+      expect(opens.higher.map((rate) => rate.name)).toEqual(['megumin']);
+      expect(opens.higher[0]).toMatchObject({ total: 60, hits: 40 });
+      expect(opens.lower.map((rate) => rate.name)).toEqual(['chastity']);
+    }, 120_000);
+
+    it('finds tags that get long looks, counting only deliberate visits', async () => {
+      const prisma = getTestPrisma();
+      // 300 opened posts with measured visits. Long looks (>= 10 s): 50 of 60 "encased", 20 of 240 others.
+      const ids = await bulkPosts(300, (i) => ['latex', ...(i <= 60 ? ['encased'] : [])]);
+      await prisma.favorite.create({ data: { postId: ids[0] } });
+      await prisma.postView.createMany({
+        data: ids.map((postId, index) => {
+          const long = index < 50 || (index >= 60 && index < 80);
+          return { postId, viewCount: 1, dwellVisits: 1, dwellMs: long ? 20_000 : 2_000, maxDwellMs: long ? 20_000 : 2_000 };
+        }),
+      });
+      // A paged visit with a long look is not a deliberate visit: excluded from the population.
+      const paged = await bulkPosts(30, () => ['encased']);
+      await prisma.postView.createMany({
+        data: paged.map((postId) => ({ postId, viewCount: 0, pagedViewCount: 1, dwellVisits: 1, pagedDwellVisits: 1, dwellMs: 30_000, pagedDwellMs: 30_000 })),
+      });
+
+      await refreshTasteProfile({ force: true });
+      const { attention } = (await getLatestTasteProfile())!.data;
+      expect(attention.measured).toMatchObject({ have: 300, enough: true });
+      expect(attention.longLooks).toMatchObject({ have: 70, enough: true });
+      expect(attention.higher.map((rate) => rate.name)).toEqual(['encased']);
+      expect(attention.higher[0]).toMatchObject({ total: 60, hits: 50 });
+    }, 120_000);
+
+    it('contrasts a theme\'s favorites with similar posts that were seen, ignoring unseen ones', async () => {
+      const prisma = getTestPrisma();
+      await enableEmbeddings();
+      const near = (jitter: number) => {
+        const vector = axis(0);
+        vector[3] = jitter;
+        return vector;
+      };
+      // Theme: 10 favorites around axis 0 (spread like a real theme), 6 of them 3D renders.
+      const favorites = await bulkPosts(10, (i) => ['maid', ...(i <= 6 ? ['3d rendering'] : [])]);
+      for (const [index, id] of favorites.entries()) await embed(id, near(index * 0.012));
+      await prisma.favorite.createMany({ data: favorites.map((postId) => ({ postId })) });
+      // 40 similar posts seen and passed over: 24 with sex toys, none rendered.
+      const seenLookalikes = await bulkPosts(40, (i) => ['maid', ...(i <= 24 ? ['sex toy'] : [])]);
+      for (const [index, id] of seenLookalikes.entries()) await embed(id, near(0.02 + index / 1000));
+      await prisma.postImpression.createMany({ data: seenLookalikes.map((postId) => ({ postId, surface: 'FEED' })) });
+      // 40 more similar posts never seen, all 3D renders: must not count.
+      const unseen = await bulkPosts(40, () => ['maid', '3d rendering']);
+      for (const [index, id] of unseen.entries()) await embed(id, near(0.03 + index / 1000));
+      // 30 posts seen far outside the theme (another region): not look-alikes, however few posts the library has.
+      const elsewhere = await bulkPosts(30, () => ['smile']);
+      for (const id of elsewhere) await embed(id, axis(2));
+      await prisma.postImpression.createMany({ data: elsewhere.map((postId) => ({ postId, surface: 'GALLERY' })) });
+
+      await refreshTasteProfile({ force: true });
+      const [theme] = (await getLatestTasteProfile())!.data.clusters;
+      expect(theme.contrast?.seen).toMatchObject({ have: 40, enough: true });
+      expect(theme.contrast?.more.map((tag) => tag.name)).toEqual(['3d rendering']);
+      expect(theme.contrast?.more[0]).toMatchObject({ share: 0.6, otherShare: 0 });
+      expect(theme.contrast?.less.map((tag) => tag.name)).toEqual(['sex toy']);
+      // The theme's own defining tag is not "picked more": both sides are inside the theme.
+      expect(theme.contrast?.more.map((tag) => tag.name)).not.toContain('maid');
+
+      // Without enough seen look-alikes the theme reports progress instead.
+      await prisma.postImpression.deleteMany({ where: { postId: { in: seenLookalikes.slice(10) } } });
+      await refreshTasteProfile({ force: true });
+      const [thin] = (await getLatestTasteProfile())!.data.clusters;
+      expect(thin.contrast).toEqual({ seen: { have: 10, need: 30, enough: false }, more: [], less: [] });
+    }, 120_000);
+  });
+
   it('POST /api/feed/taste recomputes and returns when it finished', async () => {
     await seedLibrary();
     const response = await tasteRoute.POST(

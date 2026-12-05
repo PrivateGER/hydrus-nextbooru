@@ -3,6 +3,11 @@ import { TagCategory } from "@/generated/prisma/enums";
 import { fitTasteModel, normalizeRows, type TasteMember } from "./taste";
 import {
   collectionShare,
+  contrastRates,
+  contrastSets,
+  favoriteRegion,
+  sufficiency,
+  summarizeClusterGroups,
   groupLookalikes,
   higherShare,
   isNumericTagName,
@@ -401,5 +406,142 @@ describe("packCentroids / unpackCentroids", () => {
     expect(unpackCentroids(new Uint8Array(0), 4)).toBeNull();
     expect(unpackCentroids(null, 4)).toBeNull();
     expect(unpackCentroids(new Uint8Array(new Float32Array([Number.NaN]).buffer), 1)).toBeNull();
+  });
+});
+
+describe("contrastRates", () => {
+  const tag = (id: number, name: string) => ({ id, name, category: TagCategory.GENERAL, postCount: 100 });
+  const options = { minTotal: 20, minAbsZ: 2, limit: 5 };
+
+  it("finds tags opened far more or less often than cards in general", () => {
+    // 1000 cards seen, 200 opened (20%).
+    const result = contrastRates(
+      [
+        { tag: tag(1, "megumin"), total: 50, hits: 30 }, // 60%
+        { tag: tag(2, "chastity"), total: 100, hits: 5 }, // 5%
+        { tag: tag(3, "smile"), total: 300, hits: 62 }, // ~20%: no difference
+        { tag: tag(4, "rare"), total: 10, hits: 10 }, // too few to say
+        { tag: tag(5, "site:twitter"), total: 400, hits: 200 }, // provenance
+        { tag: tag(6, "123456789"), total: 60, hits: 50 }, // numeric id
+      ],
+      { total: 1000, hits: 200 },
+      options,
+    );
+    expect(result.baseRate).toBe(0.2);
+    expect(result.higher.map((rate) => rate.name)).toEqual(["megumin"]);
+    expect(result.higher[0]).toMatchObject({ total: 50, hits: 30, rate: 0.6 });
+    expect(result.lower.map((rate) => rate.name)).toEqual(["chastity"]);
+  });
+
+  it("says nothing when the outcome never or always happens", () => {
+    expect(contrastRates([{ tag: tag(1, "x"), total: 50, hits: 0 }], { total: 100, hits: 0 }, options)).toEqual({
+      baseRate: 0,
+      higher: [],
+      lower: [],
+    });
+    expect(contrastRates([], { total: 0, hits: 0 }, options).higher).toEqual([]);
+  });
+});
+
+describe("contrastSets", () => {
+  const tags = tagMap([
+    [1, "3d rendering", 50],
+    [2, "sex toy", 50],
+    [3, "bound", 50],
+    [4, "title:batch", 50],
+  ]);
+  const options = { minSupport: 6, minAbsZ: 2, limit: 5 };
+
+  it("finds what separates favorites from similar posts seen and passed over", () => {
+    const favorites = posts(30).map((post) => post.postId);
+    const lookalikes = posts(60, 100).map((post) => post.postId);
+    const byPost = new Map<number, number[]>();
+    favorites.forEach((postId, index) => byPost.set(postId, [3, 4, ...(index < 9 ? [1] : []), ...(index < 3 ? [2] : [])]));
+    lookalikes.forEach((postId, index) => byPost.set(postId, [3, 4, ...(index < 36 ? [2] : [])]));
+
+    const result = contrastSets(favorites, lookalikes, byPost, tags, options);
+    expect(result.more.map((tag) => tag.name)).toEqual(["3d rendering"]);
+    expect(result.more[0]).toMatchObject({ share: 0.3, otherShare: 0 });
+    expect(result.less.map((tag) => tag.name)).toEqual(["sex toy"]);
+    expect(result.less[0]).toMatchObject({ share: 0.1, otherShare: 0.6 });
+  });
+
+  it("returns nothing when either side is empty", () => {
+    expect(contrastSets([], [1], new Map(), tags, options)).toEqual({ more: [], less: [] });
+  });
+});
+
+describe("sufficiency", () => {
+  it("reports progress toward a minimum", () => {
+    expect(sufficiency(12, 30)).toEqual({ have: 12, need: 30, enough: false });
+    expect(sufficiency(30, 30).enough).toBe(true);
+  });
+});
+
+describe("summarizeClusterGroups", () => {
+  it("keeps the merged cluster behind each merged summary", () => {
+    const dimensions = 2;
+    const members: TasteMember[] = [1, 2, 3, 4].map((postId) => ({ postId, weight: 1, kind: "favorite" }));
+    const vectors = normalizeRows(new Float32Array([1, 0, 1, 0, 0.9, 0.1, 0.9, 0.1]), dimensions);
+    const model = fitTasteModel(members, vectors, dimensions, { clusterCount: 2, minClusterSize: 1, maxIterations: 5 }, 1,
+      normalizeRows(new Float32Array([1, 0, 0.9, 0.1]), dimensions));
+    const tags = tagMap([[10, "maid", 10]]);
+    const byPost = new Map<number, number[]>([[1, [10]], [2, [10]], [3, [10]], [4, [10]]]);
+    const groups = summarizeClusterGroups(model, members, vectors, byPost, tags, new Map(), collectionShare(TOTAL_POSTS), {
+      exemplarCount: 4, tags: OPTIONS, mergeOverlap: 0.5, mergeTopTags: 5,
+    });
+    expect(model.clusters).toHaveLength(2);
+    expect(groups).toHaveLength(1);
+    expect(groups[0].cluster.memberPostIds.sort()).toEqual([1, 2, 3, 4]);
+    expect(groups[0].summary.memberCount).toBe(4);
+  });
+});
+
+describe("favoriteRegion", () => {
+  // Deterministic gaussian noise around one axis, like a theme's embeddings.
+  function sampler(seed: number, dimensions: number) {
+    let state = seed;
+    const uniform = () => {
+      state = (state * 1664525 + 1013904223) >>> 0;
+      return (state + 0.5) / 4294967296;
+    };
+    const gaussian = () => Math.sqrt(-2 * Math.log(uniform())) * Math.cos(2 * Math.PI * uniform());
+    return () => {
+      const vector = new Float32Array(dimensions);
+      for (let dimension = 0; dimension < dimensions; dimension += 1) vector[dimension] = gaussian() * 0.04;
+      vector[0] += 1;
+      return normalizeRows(vector, dimensions);
+    };
+  }
+
+  it("lets new posts from the theme's own distribution in (leave-one-out, no self-inclusion bias)", () => {
+    const dimensions = 768;
+    const draw = sampler(7, dimensions);
+    const favorites = Array.from({ length: 15 }, draw);
+    const vectors = new Float32Array(favorites.length * dimensions);
+    favorites.forEach((vector, row) => vectors.set(vector, row * dimensions));
+    const rowByPost = new Map(favorites.map((_, row) => [row + 1, row]));
+    const region = favoriteRegion([...rowByPost.keys()], rowByPost, vectors, dimensions, 0.1)!;
+
+    const fresh = Array.from({ length: 200 }, draw);
+    const inside = fresh.filter((vector) => {
+      let similarity = 0;
+      for (let dimension = 0; dimension < dimensions; dimension += 1) similarity += vector[dimension] * region.direction[dimension];
+      return similarity >= region.floor;
+    }).length;
+    // A 10th-percentile floor should admit roughly 90% of fresh look-alikes.
+    expect(inside / fresh.length).toBeGreaterThan(0.75);
+
+    // A post from another theme stays out.
+    const other = new Float32Array(dimensions);
+    other[1] = 1;
+    let otherSimilarity = 0;
+    for (let dimension = 0; dimension < dimensions; dimension += 1) otherSimilarity += other[dimension] * region.direction[dimension];
+    expect(otherSimilarity).toBeLessThan(region.floor);
+  });
+
+  it("needs at least two favorites with vectors", () => {
+    expect(favoriteRegion([1], new Map([[1, 0]]), new Float32Array([1, 0]), 2, 0.1)).toBeNull();
+    expect(favoriteRegion([1, 2], new Map([[1, 0]]), new Float32Array([1, 0]), 2, 0.1)).toBeNull();
   });
 });

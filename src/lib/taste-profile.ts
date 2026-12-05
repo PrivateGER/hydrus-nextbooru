@@ -23,7 +23,7 @@
 
 import type { Prisma } from "@/generated/prisma/client";
 import { prisma } from "@/lib/db";
-import { getEmbeddingVectorsForPosts } from "@/lib/embeddings/store";
+import { findNearestByVector, getEmbeddingVectorsForPosts } from "@/lib/embeddings/store";
 import {
   FEED_CONFIG,
   SIGNAL_COLLAPSE_OVERFETCH,
@@ -37,13 +37,21 @@ import { createLogger } from "@/lib/logger";
 import { fitTasteModel, normalizeRows, type TasteMember, type TasteModel } from "@/lib/taste";
 import {
   collectionShare,
+  contrastRates,
+  contrastSets,
   higherShare,
   isProvenanceTag,
+  favoriteRegion,
   liftTags,
   packCentroids,
-  summarizeClusters,
+  summarizeClusterGroups,
+  sufficiency,
   tagShares,
   unpackCentroids,
+  type RateContrast,
+  type RateContrastOptions,
+  type SetContrastOptions,
+  type Sufficiency,
   type TagInfo,
   type TagLift,
   type TagLiftOptions,
@@ -53,7 +61,7 @@ import {
 
 const tasteLog = createLogger("taste");
 
-export const TASTE_PROFILE_VERSION = 1;
+export const TASTE_PROFILE_VERSION = 2;
 
 export interface TasteProfileData {
   version: typeof TASTE_PROFILE_VERSION;
@@ -70,6 +78,19 @@ export interface TasteProfileData {
   overall: TagLift[];
   /** Tags characterizing dismissals against what is liked. */
   avoided: TagLift[];
+  /**
+   * Among post cards seen in grids (see @/lib/engagement), tags opened far
+   * more or less often than cards in general. Empty until `seen` and
+   * `opened` are both enough.
+   */
+  opens: RateContrast & { seen: Sufficiency; opened: Sufficiency };
+  /**
+   * Among posts opened (deliberately, not paged onto) with measured dwell,
+   * tags whose posts get a long look (see PROFILE_CONFIG.attention) far more
+   * or less often than usual. Empty until `measured` and `longLooks` are
+   * both enough.
+   */
+  attention: RateContrast & { measured: Sufficiency; longLooks: Sufficiency; longLookMs: number };
 }
 
 export interface TasteProfileSnapshot {
@@ -99,6 +120,34 @@ const PROFILE_CONFIG = {
   clusterTags: { limit: 12, minCount: 2, minLift: 2, prior: 2 } satisfies TagLiftOptions,
   overallTags: { limit: 120, minCount: 2, minLift: 1.5, prior: 5 } satisfies TagLiftOptions,
   avoidedTags: { limit: 24, minCount: 2, minLift: 2, prior: 3 } satisfies TagLiftOptions,
+  /** "What you open": cards seen in grids → opened. */
+  opens: {
+    minSeen: 300,
+    minOpened: 30,
+    rates: { minTotal: 15, minAbsZ: 2.5, limit: 10 } satisfies RateContrastOptions,
+  },
+  /** "What holds your attention": opened posts → a long look. */
+  attention: {
+    /** Average attentive time per deliberate visit (or video watched) that counts as a long look. */
+    longLookMs: 10_000,
+    minMeasured: 150,
+    minLongLooks: 20,
+    rates: { minTotal: 12, minAbsZ: 2.5, limit: 10 } satisfies RateContrastOptions,
+  },
+  /** Per theme: favorites against similar-looking posts seen and not favorited. */
+  lookalikes: {
+    /** Nearest posts to a theme's centroid considered as its look-alikes... */
+    neighbors: 300,
+    /**
+     * ...of which only those at least as close to the favorites' mean as
+     * this quantile of the favorites themselves: inside the theme's region.
+     */
+    memberQuantile: 0.1,
+    /** Themes with fewer favorites than this get no contrast. */
+    minFavorites: 5,
+    minSeen: 30,
+    contrast: { minSupport: 6, minAbsZ: 2.5, limit: 6 } satisfies SetContrastOptions,
+  },
   /** Fixed k-means seed: a refresh with unchanged signals reproduces the same clusters. */
   seed: 0x7a57e,
   /** Snapshots retained (newest first), the rest pruned after each refresh. */
@@ -377,8 +426,8 @@ export async function computeTasteProfile(
     weight: member.weight,
   }));
 
-  const clusters = fitted
-    ? summarizeClusters(
+  const groups = fitted
+    ? summarizeClusterGroups(
         fitted.model,
         fitted.members,
         fitted.vectors,
@@ -394,6 +443,13 @@ export async function computeTasteProfile(
         }
       )
     : [];
+  const [clusters, opens, attention] = await Promise.all([
+    embeddingConfig && groups.length > 0
+      ? addLookalikeContrast(groups, fitted!, embeddingConfig, new Set(favorites.map((row) => row.postId)), new Set(memberIds), tags, tagIdsByPost)
+      : Promise.resolve(groups.map((group) => group.summary)),
+    computeOpens(),
+    computeAttention(),
+  ]);
   const overall = liftTags(weightedMembers, tagIdsByPost, tags, collection, PROFILE_CONFIG.overallTags);
   const avoided =
     dismissalIds.length < PROFILE_CONFIG.minDismissals
@@ -417,9 +473,184 @@ export async function computeTasteProfile(
       clusters,
       overall,
       avoided,
+      opens,
+      attention,
     },
     centroids: fitted ? packCentroids(fitted.model) : null,
   };
+}
+
+type TagRateRow = { tagId: number; name: string; category: TagInfo["category"]; postCount: number; total: bigint; hits: bigint };
+
+function toRateRows(rows: TagRateRow[]) {
+  return rows.map((row) => ({
+    tag: { id: row.tagId, name: row.name, category: row.category, postCount: Number(row.postCount) },
+    total: Number(row.total),
+    hits: Number(row.hits),
+  }));
+}
+
+/**
+ * "What you open". Population: posts whose card was seen in a grid. Hit:
+ * opened deliberately at any time (viewCount > 0). Aggregated in SQL, so
+ * the tag rows of thousands of seen cards never load into memory.
+ */
+async function computeOpens(): Promise<TasteProfileData["opens"]> {
+  const config = PROFILE_CONFIG.opens;
+  const [totals] = await prisma.$queryRaw<{ total: bigint; hits: bigint }[]>`
+    WITH seen AS (SELECT DISTINCT "postId" FROM "PostImpression")
+    SELECT count(*) AS total, count(*) FILTER (WHERE v."viewCount" > 0) AS hits
+    FROM seen LEFT JOIN "PostView" v ON v."postId" = seen."postId"
+  `;
+  const seen = sufficiency(Number(totals?.total ?? 0), config.minSeen);
+  const opened = sufficiency(Number(totals?.hits ?? 0), config.minOpened);
+  if (!seen.enough || !opened.enough) {
+    return { seen, opened, baseRate: seen.have > 0 ? opened.have / seen.have : 0, higher: [], lower: [] };
+  }
+  const rows = await prisma.$queryRaw<TagRateRow[]>`
+    WITH seen AS (SELECT DISTINCT "postId" FROM "PostImpression"),
+    population AS (
+      SELECT seen."postId", COALESCE(v."viewCount", 0) > 0 AS hit
+      FROM seen LEFT JOIN "PostView" v ON v."postId" = seen."postId"
+    )
+    SELECT t.id AS "tagId", t.name, t.category, t."postCount",
+           count(*) AS total, count(*) FILTER (WHERE population.hit) AS hits
+    FROM population
+    JOIN "PostTag" pt ON pt."postId" = population."postId"
+    JOIN "Tag" t ON t.id = pt."tagId"
+    GROUP BY t.id
+    HAVING count(*) >= ${config.rates.minTotal}
+  `;
+  return {
+    seen,
+    opened,
+    ...contrastRates(toRateRows(rows), { total: seen.have, hits: opened.have }, config.rates),
+  };
+}
+
+/**
+ * "What holds your attention". Population: posts opened deliberately with
+ * at least one measured deliberate visit (paged visits are left out: paging
+ * past a page is not a choice to leave). Hit: average attentive time per
+ * such visit, or video watched, of at least longLookMs.
+ */
+async function computeAttention(): Promise<TasteProfileData["attention"]> {
+  const config = PROFILE_CONFIG.attention;
+  const [totals] = await prisma.$queryRaw<{ total: bigint; hits: bigint }[]>`
+    SELECT count(*) AS total,
+           count(*) FILTER (WHERE
+             ("dwellMs" - "pagedDwellMs")::float / ("dwellVisits" - "pagedDwellVisits") >= ${config.longLookMs}
+             OR "videoWatchedMs" >= ${config.longLookMs}) AS hits
+    FROM "PostView"
+    WHERE "viewCount" > 0 AND "dwellVisits" > "pagedDwellVisits"
+  `;
+  const measured = sufficiency(Number(totals?.total ?? 0), config.minMeasured);
+  const longLooks = sufficiency(Number(totals?.hits ?? 0), config.minLongLooks);
+  const base = { measured, longLooks, longLookMs: config.longLookMs };
+  if (!measured.enough || !longLooks.enough) {
+    return { ...base, baseRate: measured.have > 0 ? longLooks.have / measured.have : 0, higher: [], lower: [] };
+  }
+  const rows = await prisma.$queryRaw<TagRateRow[]>`
+    WITH population AS (
+      SELECT "postId",
+             (("dwellMs" - "pagedDwellMs")::float / ("dwellVisits" - "pagedDwellVisits") >= ${config.longLookMs}
+               OR "videoWatchedMs" >= ${config.longLookMs}) AS hit
+      FROM "PostView"
+      WHERE "viewCount" > 0 AND "dwellVisits" > "pagedDwellVisits"
+    )
+    SELECT t.id AS "tagId", t.name, t.category, t."postCount",
+           count(*) AS total, count(*) FILTER (WHERE population.hit) AS hits
+    FROM population
+    JOIN "PostTag" pt ON pt."postId" = population."postId"
+    JOIN "Tag" t ON t.id = pt."tagId"
+    GROUP BY t.id
+    HAVING count(*) >= ${config.rates.minTotal}
+  `;
+  return {
+    ...base,
+    ...contrastRates(toRateRows(rows), { total: measured.have, hits: longLooks.have }, config.rates),
+  };
+}
+
+/**
+ * For each theme with enough favorites: its favorites against the posts
+ * nearest its centroid that were seen (card impression, open, or paged
+ * onto) and are neither favorites nor taste members. Look-alikes the user
+ * never saw say nothing about choice, so they are left out; a theme with
+ * too few seen look-alikes gets an empty contrast and its progress.
+ */
+async function addLookalikeContrast(
+  groups: ReturnType<typeof summarizeClusterGroups>,
+  fitted: { members: TasteMember[]; vectors: Float32Array },
+  embeddingConfig: NonNullable<Awaited<ReturnType<typeof resolveEmbeddingConfig>>["config"]>,
+  favoriteIds: ReadonlySet<number>,
+  memberIds: ReadonlySet<number>,
+  tags: Map<number, TagInfo>,
+  tagIdsByPost: Map<number, number[]>
+): Promise<TasteProfileCluster[]> {
+  const config = PROFILE_CONFIG.lookalikes;
+  const eligible = groups.map((group) => group.cluster.favoritePostIds.length >= config.minFavorites);
+  const rowByPost = new Map(fitted.members.map((member, row) => [member.postId, row]));
+  // The region is where the theme's favorites lie (its weak view members can
+  // sit far off, a post opened once): around their mean, no farther out than
+  // the favorites themselves (see favoriteRegion for why leave-one-out).
+  const regions = groups.map((group, index) =>
+    eligible[index]
+      ? favoriteRegion(group.cluster.favoritePostIds, rowByPost, fitted.vectors, embeddingConfig.dimensions, config.memberQuantile)
+      : null
+  );
+  const neighborhoods = await Promise.all(
+    regions.map(async (region) => {
+      if (!region) return [];
+      const neighbors = await findNearestByVector({
+        vector: region.direction,
+        config: embeddingConfig,
+        limit: config.neighbors,
+      });
+      return neighbors.filter((neighbor) => neighbor.score >= region.floor);
+    })
+  );
+  const candidateIds = [
+    ...new Set(
+      neighborhoods.flatMap((neighbors) =>
+        neighbors.map((neighbor) => neighbor.postId).filter((id) => !favoriteIds.has(id) && !memberIds.has(id))
+      )
+    ),
+  ];
+  const seenRows =
+    candidateIds.length > 0
+      ? await prisma.$queryRaw<{ postId: number }[]>`
+          SELECT "postId" FROM "PostImpression" WHERE "postId" = ANY(${candidateIds}::int[])
+          UNION
+          SELECT "postId" FROM "PostView" WHERE "postId" = ANY(${candidateIds}::int[])
+        `
+      : [];
+  const seen = new Set(seenRows.map((row) => Number(row.postId)));
+  const lookalikeIds = candidateIds.filter((id) => seen.has(id));
+  const missingTags = lookalikeIds.filter((id) => !tagIdsByPost.has(id));
+  for (const row of await loadPostTags(missingTags)) {
+    if (isProvenanceTag(row.name)) continue;
+    if (!tags.has(row.tagId)) {
+      tags.set(row.tagId, { id: row.tagId, name: row.name, category: row.category, postCount: Number(row.postCount) });
+    }
+    const existing = tagIdsByPost.get(row.postId);
+    if (existing) existing.push(row.tagId);
+    else tagIdsByPost.set(row.postId, [row.tagId]);
+  }
+
+  return groups.map((group, index) => {
+    if (!eligible[index] || !regions[index]) return group.summary;
+    const lookalikes = neighborhoods[index]
+      .map((neighbor) => neighbor.postId)
+      .filter((id) => seen.has(id) && !favoriteIds.has(id) && !memberIds.has(id));
+    const enough = sufficiency(lookalikes.length, config.minSeen);
+    return {
+      ...group.summary,
+      contrast: enough.enough
+        ? { seen: enough, ...contrastSets(group.cluster.favoritePostIds, lookalikes, tagIdsByPost, tags, config.contrast) }
+        : { seen: enough, more: [], less: [] },
+    };
+  });
 }
 
 async function fitMembers(
