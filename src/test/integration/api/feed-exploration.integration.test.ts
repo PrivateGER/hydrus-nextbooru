@@ -19,7 +19,7 @@ import { sampleUnseenEmbeddedPostIds, upsertCompleteEmbedding } from '@/lib/embe
 const DIMENSIONS = 768;
 const EMBEDDING_CONFIG = {
   baseUrl: 'https://openrouter.ai/api/v1',
-  model: 'google/gemini-embedding-2-preview',
+  model: 'google/gemini-embedding-2',
   dimensions: DIMENSIONS,
   imageMaxResolution: 1024,
   videoEnabled: false,

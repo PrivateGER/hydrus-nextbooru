@@ -72,7 +72,7 @@ import { hashImageBytes } from "@/lib/embeddings/image-query-cache";
 
 const config = {
   baseUrl: "https://openrouter.ai/api/v1",
-  model: "google/gemini-embedding-2-preview",
+  model: "google/gemini-embedding-2",
   dimensions: 3,
   imageMaxResolution: 1024,
 };

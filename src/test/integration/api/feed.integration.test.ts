@@ -136,7 +136,7 @@ describe('GET /api/feed (Integration)', () => {
     const dimensions = 768;
     const embeddingConfig = {
       baseUrl: 'https://openrouter.ai/api/v1',
-      model: 'google/gemini-embedding-2-preview',
+      model: 'google/gemini-embedding-2',
       dimensions,
       imageMaxResolution: 1024,
     };
@@ -237,7 +237,7 @@ describe('GET /api/feed (Integration)', () => {
     const dimensions = 768;
     const embeddingConfig = {
       baseUrl: 'https://openrouter.ai/api/v1',
-      model: 'google/gemini-embedding-2-preview',
+      model: 'google/gemini-embedding-2',
       dimensions,
       imageMaxResolution: 1024,
     };
@@ -343,7 +343,7 @@ describe('GET /api/feed (Integration)', () => {
     const dimensions = 768;
     const embeddingConfig = {
       baseUrl: 'https://openrouter.ai/api/v1',
-      model: 'google/gemini-embedding-2-preview',
+      model: 'google/gemini-embedding-2',
       dimensions,
       imageMaxResolution: 1024,
       videoEnabled: false,
