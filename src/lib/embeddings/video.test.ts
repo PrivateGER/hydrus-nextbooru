@@ -3,10 +3,13 @@ import { execFileSync, spawnSync } from "child_process";
 import { mkdtemp, rm } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
+import sharp from "sharp";
 import {
   extendBlackThroughFades,
+  pickKeyframeIndices,
   planVideoSampleWindows,
   preprocessVideoForEmbedding,
+  preprocessVideoKeyframesForEmbedding,
   type FrameLuma,
 } from "@/lib/embeddings/video";
 import {
@@ -109,6 +112,35 @@ describe("extendBlackThroughFades", () => {
 
   it("passes black runs through when no luma samples are available", () => {
     expect(extendBlackThroughFades([{ start: 1, end: 2 }], [], 10)).toEqual([{ start: 1, end: 2 }]);
+  });
+});
+
+describe("pickKeyframeIndices", () => {
+  it("takes the centre of six equal slices of the sample", () => {
+    expect(pickKeyframeIndices(60)).toEqual([5, 15, 25, 35, 45, 55]);
+    expect(pickKeyframeIndices(24)).toEqual([2, 6, 10, 14, 18, 22]);
+  });
+
+  it("returns every frame once when the sample has fewer than six", () => {
+    expect(pickKeyframeIndices(4)).toEqual([0, 1, 2, 3]);
+    expect(pickKeyframeIndices(1)).toEqual([0]);
+  });
+
+  it("never repeats or leaves the sample, whatever its length", () => {
+    for (let frameCount = 1; frameCount <= 200; frameCount++) {
+      const indices = pickKeyframeIndices(frameCount);
+      expect(new Set(indices).size).toBe(indices.length);
+      expect(indices.length).toBe(Math.min(6, frameCount));
+      expect(Math.min(...indices)).toBeGreaterThanOrEqual(0);
+      expect(Math.max(...indices)).toBeLessThan(frameCount);
+      expect([...indices].sort((a, b) => a - b)).toEqual(indices);
+    }
+  });
+
+  it("rejects an empty or fractional frame count", () => {
+    expect(() => pickKeyframeIndices(0)).toThrow(RangeError);
+    expect(() => pickKeyframeIndices(2.5)).toThrow(RangeError);
+    expect(() => pickKeyframeIndices(10, 0)).toThrow(RangeError);
   });
 });
 
@@ -253,6 +285,62 @@ describe.skipIf(!ffmpegInstalled)("preprocessVideoForEmbedding", () => {
     expect(Math.max(...luma)).toBeGreaterThan(80);
     expect(Math.min(...luma)).toBeGreaterThan(16);
   });
+
+  async function decodeKeyframe(dataUrl: string) {
+    expect(dataUrl.startsWith("data:image/webp;base64,")).toBe(true);
+    const bytes = Buffer.from(dataUrl.slice("data:image/webp;base64,".length), "base64");
+    const image = sharp(bytes);
+    const [metadata, stats] = await Promise.all([image.metadata(), image.stats()]);
+    const meanLuma = stats.channels.slice(0, 3).reduce((sum, channel) => sum + channel.mean, 0) / 3;
+    return { width: metadata.width, height: metadata.height, meanLuma, bytes };
+  }
+
+  it("extracts six distinct keyframes from the same trimmed sample the clip uses", async () => {
+    const [clip, keyframes] = await Promise.all([
+      preprocessVideoForEmbedding(longWithBlack),
+      preprocessVideoKeyframesForEmbedding(longWithBlack),
+    ]);
+
+    expect(keyframes.sampledRanges).toEqual(clip.sampledRanges);
+    expect(keyframes.dataUrls).toHaveLength(6);
+    expect(keyframes.processedWidth).toBe(320);
+    expect(keyframes.processedHeight).toBe(240);
+
+    const frames = await Promise.all(keyframes.dataUrls.map(decodeKeyframe));
+    for (const frame of frames) {
+      expect(frame.width).toBe(320);
+      expect(frame.height).toBe(240);
+      // The black leader, fade-in and trailer were trimmed before picking frames.
+      expect(frame.meanLuma).toBeGreaterThan(40);
+    }
+    // testsrc2 moves, so frames from different parts of the sample differ.
+    expect(new Set(frames.map((frame) => frame.bytes.toString("base64"))).size).toBe(6);
+  }, 60000);
+
+  it("downscales keyframes to the 480p sample", async () => {
+    const keyframes = await preprocessVideoKeyframesForEmbedding(shortClip);
+
+    expect(keyframes.sourceWidth).toBe(1920);
+    expect(keyframes.sourceHeight).toBe(1080);
+    expect(keyframes.dataUrls).toHaveLength(6);
+    const frame = await decodeKeyframe(keyframes.dataUrls[0]);
+    expect(frame.width).toBe(480);
+    expect(frame.height).toBe(270);
+  }, 60000);
+
+  it("returns every frame of a sample shorter than six frames", async () => {
+    const tiny = join(dir, "tiny.mp4");
+    // 1.5 s at the 2 fps sample rate leaves three frames.
+    runFixtureFfmpeg([
+      "-loglevel", "error",
+      "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10:duration=1.5",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-y", tiny,
+    ]);
+
+    const keyframes = await preprocessVideoKeyframesForEmbedding(tiny);
+
+    expect(keyframes.dataUrls).toHaveLength(3);
+  }, 60000);
 
   it("rejects files without a video stream", async () => {
     const audioOnly = join(dir, "audio.m4a");

@@ -131,6 +131,8 @@ export interface ImageEmbeddingRequest {
 
 export type EmbeddingMediaInput =
   | { type: "image"; dataUrl: string }
+  /** Several images aggregated into ONE embedding (e.g. a video's keyframes). */
+  | { type: "images"; dataUrls: string[] }
   | { type: "video"; dataUrl: string; format: string };
 
 export interface MediaEmbeddingsRequest {
@@ -173,6 +175,7 @@ export const SETTINGS_KEYS = {
   EMBEDDING_DIMENSIONS: "openrouter.embedding.dimensions",
   EMBEDDING_IMAGE_MAX_RESOLUTION: "openrouter.embedding.imageMaxResolution",
   EMBEDDING_VIDEO_ENABLED: "openrouter.embedding.videoEnabled",
+  EMBEDDING_VIDEO_METHOD: "openrouter.embedding.videoMethod",
   EMBEDDING_CALIBRATION: "openrouter.embedding.calibration",
   EMBEDDING_CALIBRATION_GENERATION: "openrouter.embedding.calibrationGeneration",
 } as const;
@@ -232,6 +235,22 @@ export const DEFAULT_EMBEDDING_MODEL = "google/gemini-embedding-2";
 export const DEFAULT_EMBEDDING_DIMENSIONS = 1536;
 export const DEFAULT_EMBEDDING_IMAGE_MAX_RESOLUTION = 1024;
 export const DEFAULT_EMBEDDING_VIDEO_ENABLED = false;
+/**
+ * How a video is turned into embedding input.
+ * - "clip": the black-trimmed 30 s / 480p sample as a video part (~$0.017-0.024 per video).
+ * - "keyframes": six evenly spaced frames of that same sample as image parts
+ *   in one input (~$0.0007 per video). Measured on 200 prod videos: equal
+ *   text-search quality to "clip"; its vectors score ~0.006 higher against
+ *   text queries and sit slightly closer to other keyframe vectors than to
+ *   clip vectors, so a library mixing both methods tilts towards keyframe videos.
+ * The method only affects new computations; stored vectors keep the method
+ * recorded on their row and stay searchable either way.
+ */
+export const EMBEDDING_VIDEO_METHODS = ["clip", "keyframes"] as const;
+export type VideoEmbeddingMethod = typeof EMBEDDING_VIDEO_METHODS[number];
+export const DEFAULT_EMBEDDING_VIDEO_METHOD: VideoEmbeddingMethod = "keyframes";
+/** Gemini Embedding 2 accepts at most 6 images in one request. */
+export const EMBEDDING_VIDEO_KEYFRAME_COUNT = 6;
 // Reserved outside EMBEDDING_RESOLUTION_OPTIONS: video vectors ignore image settings.
 export const EMBEDDING_VIDEO_MAX_RESOLUTION = 480;
 /** Length of each sampled video window in seconds. */

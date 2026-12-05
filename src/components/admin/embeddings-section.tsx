@@ -18,6 +18,7 @@ import { ModelSelect } from "@/components/admin/model-select";
 import {
   EMBEDDING_DIMENSION_OPTIONS,
   EMBEDDING_RESOLUTION_OPTIONS,
+  EMBEDDING_VIDEO_KEYFRAME_COUNT,
   EMBEDDING_VIDEO_SAMPLE_WINDOW_COUNT,
   EMBEDDING_VIDEO_SAMPLE_WINDOW_SECONDS,
   POPULAR_EMBEDDING_MODELS,
@@ -52,6 +53,8 @@ export function EmbeddingsSection({
     setImageMaxResolution,
     videoEnabled,
     setVideoEnabled,
+    videoMethod,
+    setVideoMethod,
     saveSettings,
     computeMissing,
     retryFailed,
@@ -148,11 +151,27 @@ export function EmbeddingsSection({
               Embed videos
               <span className="block text-xs text-zinc-500 dark:text-zinc-400">
                 Samples up to {EMBEDDING_VIDEO_SAMPLE_WINDOW_COUNT} x {EMBEDDING_VIDEO_SAMPLE_WINDOW_SECONDS}s per video (start, middle, end; black
-                frames skipped) via ffmpeg. Requires a model with video input; video seconds are billed far above image tokens.
-                Turning this off stops computing new video embeddings; ones already computed stay searchable.
+                frames skipped) via ffmpeg. Turning this off stops computing new video embeddings; ones already computed stay searchable.
               </span>
             </span>
           </label>
+
+          <div>
+            <label htmlFor="embedding-video-method-select" className="mb-1.5 block text-sm font-medium text-zinc-700 dark:text-zinc-300">Video input</label>
+            <Select
+              id="embedding-video-method-select"
+              value={videoMethod}
+              disabled={!videoEnabled}
+              onChange={(event) => setVideoMethod(event.target.value === "clip" ? "clip" : "keyframes")}
+            >
+              <option value="keyframes">{EMBEDDING_VIDEO_KEYFRAME_COUNT} keyframes as images (about 1/25 the cost)</option>
+              <option value="clip">Sampled clip as video (billed per second)</option>
+            </Select>
+            <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+              Applies to videos embedded from now on; existing video embeddings keep their method. Search quality measured equal; keyframe
+              vectors rank slightly higher against clip ones, so a library mixing both leans a little towards keyframe videos.
+            </p>
+          </div>
 
           <Button onClick={saveSettings} loading={isSaving} disabled={isSaving || status?.batchRunning}>
             <CheckCircleIconSolid className="h-4 w-4" />
@@ -188,7 +207,7 @@ export function EmbeddingsSection({
               <span>Backend: {settings?.baseUrl}</span>
               <span>Dimensions: {settings?.dimensions}</span>
               <span>Resolution: {settings?.imageMaxResolution}px</span>
-              <span>Videos: {settings?.videoEnabled ? "on" : "off"}</span>
+              <span>Videos: {settings?.videoEnabled ? (settings.videoMethod === "clip" ? "on (clip)" : "on (keyframes)") : "off"}</span>
               <span>vector: {stats.extensions.vector || "missing"}</span>
               <span>vchord: {stats.extensions.vchord || "missing"}</span>
             </div>

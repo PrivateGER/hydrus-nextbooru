@@ -104,11 +104,13 @@ describe("admin embeddings route", () => {
 
   it("PUT saves settings and invalidates the feed cache", async () => {
     const { PUT } = await import("./route");
-    const response = await PUT(request("PUT", { model: "new-model", dimensions: 512, videoEnabled: true }));
+    const response = await PUT(request("PUT", {
+      model: "new-model", dimensions: 512, videoEnabled: true, videoMethod: "clip",
+    }));
 
     expect(response.status).toBe(200);
     expect(mockUpdateEmbeddingSettings).toHaveBeenCalledWith(
-      expect.objectContaining({ model: "new-model", dimensions: 512, videoEnabled: true })
+      expect.objectContaining({ model: "new-model", dimensions: 512, videoEnabled: true, videoMethod: "clip" })
     );
     expect(mockInvalidateFeedCache).toHaveBeenCalledTimes(1);
   });

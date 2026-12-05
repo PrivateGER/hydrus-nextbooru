@@ -5,10 +5,13 @@ import {
   DEFAULT_EMBEDDING_IMAGE_MAX_RESOLUTION,
   DEFAULT_EMBEDDING_MODEL,
   DEFAULT_EMBEDDING_VIDEO_ENABLED,
+  DEFAULT_EMBEDDING_VIDEO_METHOD,
   EMBEDDING_DIMENSION_OPTIONS,
+  EMBEDDING_VIDEO_METHODS,
   EMBEDDING_RESOLUTION_OPTIONS,
   SETTINGS_KEYS,
   type OpenRouterSettings,
+  type VideoEmbeddingMethod,
 } from "@/lib/openrouter/types";
 import { maskApiKey, updateSettings } from "@/lib/openrouter/settings";
 
@@ -24,6 +27,7 @@ export interface EmbeddingSettings {
   dimensions: number;
   imageMaxResolution: number;
   videoEnabled: boolean;
+  videoMethod: VideoEmbeddingMethod;
 }
 
 /**
@@ -36,6 +40,16 @@ export interface EmbeddingConfig {
   dimensions: number;
   imageMaxResolution: number;
   videoEnabled: boolean;
+  /**
+   * How NEW video embeddings are built. Computation-only like videoEnabled:
+   * rows of both methods share the config key and stay searchable. Optional
+   * so callers that only read vectors need not supply it.
+   */
+  videoMethod?: VideoEmbeddingMethod;
+}
+
+export function isVideoEmbeddingMethod(value: unknown): value is VideoEmbeddingMethod {
+  return typeof value === "string" && (EMBEDDING_VIDEO_METHODS as readonly string[]).includes(value);
 }
 
 export function isSupportedEmbeddingDimensions(value: number): value is typeof EMBEDDING_DIMENSION_OPTIONS[number] {
@@ -61,6 +75,7 @@ export function isEmbeddingProviderConfigured(settings: Pick<EmbeddingSettings, 
 
 export function toEmbeddingConfig(
   settings: Pick<EmbeddingSettings, "baseUrl" | "model" | "dimensions" | "imageMaxResolution" | "videoEnabled">
+    & Partial<Pick<EmbeddingSettings, "videoMethod">>
 ): EmbeddingConfig {
   return {
     baseUrl: normalizeEmbeddingBaseUrl(settings.baseUrl),
@@ -68,6 +83,7 @@ export function toEmbeddingConfig(
     dimensions: settings.dimensions,
     imageMaxResolution: settings.imageMaxResolution,
     videoEnabled: settings.videoEnabled,
+    videoMethod: settings.videoMethod ?? DEFAULT_EMBEDDING_VIDEO_METHOD,
   };
 }
 
@@ -94,6 +110,7 @@ export async function getEmbeddingSettings(): Promise<EmbeddingSettings> {
           SETTINGS_KEYS.EMBEDDING_DIMENSIONS,
           SETTINGS_KEYS.EMBEDDING_IMAGE_MAX_RESOLUTION,
           SETTINGS_KEYS.EMBEDDING_VIDEO_ENABLED,
+          SETTINGS_KEYS.EMBEDDING_VIDEO_METHOD,
         ],
       },
     },
@@ -126,7 +143,12 @@ export async function getEmbeddingSettings(): Promise<EmbeddingSettings> {
     dimensions: safeDimensions,
     imageMaxResolution: safeResolution,
     videoEnabled: parseBooleanSetting(settings.get(SETTINGS_KEYS.EMBEDDING_VIDEO_ENABLED) || null, DEFAULT_EMBEDDING_VIDEO_ENABLED),
+    videoMethod: parseVideoMethodSetting(settings.get(SETTINGS_KEYS.EMBEDDING_VIDEO_METHOD) ?? null),
   };
+}
+
+function parseVideoMethodSetting(value: string | null): VideoEmbeddingMethod {
+  return isVideoEmbeddingMethod(value) ? value : DEFAULT_EMBEDDING_VIDEO_METHOD;
 }
 
 export async function getEmbeddingOpenRouterSettings(): Promise<OpenRouterSettings & EmbeddingConfig> {
@@ -140,6 +162,7 @@ export async function getEmbeddingOpenRouterSettings(): Promise<OpenRouterSettin
     dimensions: settings.dimensions,
     imageMaxResolution: settings.imageMaxResolution,
     videoEnabled: settings.videoEnabled,
+    videoMethod: settings.videoMethod,
   };
 }
 
@@ -150,6 +173,7 @@ export async function updateEmbeddingSettings(input: {
   dimensions?: number;
   imageMaxResolution?: number;
   videoEnabled?: boolean;
+  videoMethod?: string;
 }): Promise<void> {
   const settings: Partial<Record<string, string>> = {};
 
@@ -192,6 +216,13 @@ export async function updateEmbeddingSettings(input: {
 
   if (input.videoEnabled !== undefined) {
     settings[SETTINGS_KEYS.EMBEDDING_VIDEO_ENABLED] = String(input.videoEnabled);
+  }
+
+  if (input.videoMethod !== undefined) {
+    if (!isVideoEmbeddingMethod(input.videoMethod)) {
+      throw new Error(`Video embedding method must be one of: ${EMBEDDING_VIDEO_METHODS.join(", ")}`);
+    }
+    settings[SETTINGS_KEYS.EMBEDDING_VIDEO_METHOD] = input.videoMethod;
   }
 
   await updateSettings(settings);

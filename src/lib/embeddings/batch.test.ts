@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => {
     isEmbeddingProviderConfigured: vi.fn(),
     preprocessImageForEmbedding: vi.fn(),
     preprocessVideoForEmbedding: vi.fn(),
+    preprocessVideoKeyframesForEmbedding: vi.fn(),
     isVideoToolingAvailable: vi.fn(),
     toEmbeddingConfig: vi.fn(),
     upsertCompleteEmbedding: vi.fn(),
@@ -59,6 +60,7 @@ vi.mock("@/lib/embeddings/image", () => ({
 
 vi.mock("@/lib/embeddings/video", () => ({
   preprocessVideoForEmbedding: mocks.preprocessVideoForEmbedding,
+  preprocessVideoKeyframesForEmbedding: mocks.preprocessVideoKeyframesForEmbedding,
   isVideoToolingAvailable: mocks.isVideoToolingAvailable,
 }));
 
@@ -84,6 +86,7 @@ const config = {
   dimensions: 3,
   imageMaxResolution: 1024,
   videoEnabled: true,
+  videoMethod: "clip" as const,
 };
 
 function post(id: number): EmbeddingPostToProcess {
@@ -116,6 +119,17 @@ function processedVideo(id: number) {
   return {
     dataUrl: `data:video/mp4;base64,${id}`,
     format: "mp4",
+    sourceWidth: 1280,
+    sourceHeight: 720,
+    processedWidth: 480,
+    processedHeight: 270,
+    sampledRanges: [{ start: 0, end: 10 }],
+  };
+}
+
+function processedKeyframes(id: number) {
+  return {
+    dataUrls: Array.from({ length: 6 }, (_, frame) => `data:image/webp;base64,v${id}f${frame}`),
     sourceWidth: 1280,
     sourceHeight: 720,
     processedWidth: 480,
@@ -159,6 +173,10 @@ describe("batchComputeEmbeddings", () => {
     mocks.preprocessImageForEmbedding.mockImplementation(async (filePath: string) => processedImage(idFromPath(filePath)));
     mocks.preprocessVideoForEmbedding.mockReset();
     mocks.preprocessVideoForEmbedding.mockImplementation(async (filePath: string) => processedVideo(idFromPath(filePath)));
+    mocks.preprocessVideoKeyframesForEmbedding.mockReset();
+    mocks.preprocessVideoKeyframesForEmbedding.mockImplementation(
+      async (filePath: string) => processedKeyframes(idFromPath(filePath))
+    );
     mocks.isVideoToolingAvailable.mockResolvedValue(true);
     mocks.upsertCompleteEmbedding.mockReset();
     mocks.upsertCompleteEmbedding.mockResolvedValue(undefined);
@@ -220,7 +238,7 @@ describe("batchComputeEmbeddings", () => {
     expect(mocks.preprocessVideoForEmbedding).toHaveBeenCalledWith("/files/hash-2.mp4");
 
     const [request] = mocks.createMediaEmbeddings.mock.calls[0];
-    const byDataUrl = new Map(request.media.map((media: EmbeddingMediaInput) => [media.dataUrl, media]));
+    const byDataUrl = new Map(request.media.map((media: EmbeddingMediaInput) => ["dataUrl" in media ? media.dataUrl : null, media]));
     expect(byDataUrl.get("data:video/mp4;base64,2")).toEqual({
       type: "video",
       dataUrl: "data:video/mp4;base64,2",
@@ -228,12 +246,76 @@ describe("batchComputeEmbeddings", () => {
     });
     expect(byDataUrl.get("data:image/webp;base64,1")).toEqual({ type: "image", dataUrl: "data:image/webp;base64,1" });
 
-    const videoRow = mocks.upsertCompleteEmbedding.mock.calls.map(([call]) => call).find((call) => call.postId === 2);
-    expect(videoRow).toMatchObject({
+    const rows = mocks.upsertCompleteEmbedding.mock.calls.map(([call]) => call);
+    expect(rows.find((call) => call.postId === 2)).toMatchObject({
       sourceWidth: 1280,
       sourceHeight: 720,
       processedWidth: 480,
       processedHeight: 270,
+      videoMethod: "clip",
+    });
+    expect(rows.find((call) => call.postId === 1)?.videoMethod).toBeNull();
+    expect(mocks.preprocessVideoKeyframesForEmbedding).not.toHaveBeenCalled();
+  });
+
+  it("embeds videos from keyframes in a request of their own when the keyframe method is active", async () => {
+    mocks.toEmbeddingConfig.mockReturnValue({ ...config, videoMethod: "keyframes" });
+    const posts = [post(1), videoPost(2), post(3), videoPost(4)];
+
+    mocks.countPendingEmbeddings.mockResolvedValue(posts.length);
+    mocks.findEmbeddingPostsToProcess.mockResolvedValue(posts);
+    mocks.createMediaEmbeddings.mockImplementation(async ({ media }: { media: EmbeddingMediaInput[] }) =>
+      media.map((_, index) => ({ embedding: [index + 1, 0, 0], model: config.model }))
+    );
+
+    const result = await batchComputeEmbeddings({ batchSize: posts.length });
+
+    expect(result).toEqual({ processed: 4, succeeded: 4, failed: 0 });
+    expect(mocks.preprocessVideoForEmbedding).not.toHaveBeenCalled();
+    expect(mocks.preprocessVideoKeyframesForEmbedding.mock.calls.map(([filePath]) => filePath).sort()).toEqual([
+      "/files/hash-2.mp4",
+      "/files/hash-4.mp4",
+    ]);
+
+    const requests = mocks.createMediaEmbeddings.mock.calls.map(([call]) => call.media as EmbeddingMediaInput[]);
+    // Images share one request; each keyframe video carries six images and goes alone.
+    expect(requests).toHaveLength(3);
+    const keyframeRequests = requests.filter((media) => media.some((item) => item.type === "images"));
+    expect(keyframeRequests).toHaveLength(2);
+    for (const media of keyframeRequests) expect(media).toHaveLength(1);
+    expect(keyframeRequests.flat()).toContainEqual({
+      type: "images",
+      dataUrls: processedKeyframes(2).dataUrls,
+    });
+    expect(requests.find((media) => media.every((item) => item.type === "image"))).toHaveLength(2);
+
+    const rows = mocks.upsertCompleteEmbedding.mock.calls.map(([call]) => call);
+    expect(rows.find((call) => call.postId === 4)).toMatchObject({
+      videoMethod: "keyframes",
+      processedWidth: 480,
+      processedHeight: 270,
+    });
+    expect(rows.find((call) => call.postId === 3)?.videoMethod).toBeNull();
+  });
+
+  it("records the attempted keyframe method when keyframe extraction fails", async () => {
+    mocks.toEmbeddingConfig.mockReturnValue({ ...config, videoMethod: "keyframes" });
+    const posts = [videoPost(1), post(2)];
+
+    mocks.countPendingEmbeddings.mockResolvedValue(posts.length);
+    mocks.findEmbeddingPostsToProcess.mockResolvedValue(posts);
+    mocks.preprocessVideoKeyframesForEmbedding.mockRejectedValue(new Error("Could not count frames"));
+    mocks.createMediaEmbeddings.mockImplementation(async ({ media }: { media: EmbeddingMediaInput[] }) =>
+      media.map((_, index) => ({ embedding: [index + 1, 0, 0], model: config.model }))
+    );
+
+    const result = await batchComputeEmbeddings({ batchSize: posts.length });
+
+    expect(result).toEqual({ processed: 2, succeeded: 1, failed: 1 });
+    expect(mocks.upsertFailedEmbedding.mock.calls[0][0]).toMatchObject({
+      postId: 1,
+      errorMessage: "Could not count frames",
+      videoMethod: "keyframes",
     });
   });
 
@@ -257,6 +339,7 @@ describe("batchComputeEmbeddings", () => {
       sourceWidth: 1280,
       sourceHeight: 720,
       processedWidth: null,
+      videoMethod: "clip",
     });
     expect(mocks.createMediaEmbeddings.mock.calls[0][0].media).toEqual([
       { type: "image", dataUrl: "data:image/webp;base64,2" },
@@ -402,7 +485,7 @@ describe("batchComputeEmbeddings", () => {
       ["video", "image"],
     ]);
     for (const media of requests) {
-      const bytes = media.reduce((sum, item) => sum + item.dataUrl.length, 0);
+      const bytes = media.reduce((sum, item) => sum + ("dataUrl" in item ? item.dataUrl.length : 0), 0);
       expect(bytes).toBeLessThanOrEqual(requestBudgetBytes);
     }
   });

@@ -58,6 +58,11 @@ enum EmbeddingStatus {
   FAILED
 }
 
+enum VideoEmbeddingMethod {
+  CLIP
+  KEYFRAMES
+}
+
 enum Orientation {
   landscape
   portrait
@@ -347,6 +352,8 @@ model PostEmbedding {
   processedWidth     Int?
   processedHeight    Int?
   embedding          Unsupported("vector")?
+  /// How a video's input was built (null for images); see EMBEDDING_VIDEO_METHODS.
+  videoMethod        VideoEmbeddingMethod?
   status             EmbeddingStatus        @default(COMPLETE)
   errorMessage       String?
   computedAt         DateTime?

@@ -1,3 +1,4 @@
+import type { VideoEmbeddingMethod } from "@/lib/openrouter/types";
 // Admin page types
 
 export interface SyncStatus {
@@ -99,6 +100,7 @@ export interface EmbeddingSettings {
   dimensions: number;
   imageMaxResolution: number;
   videoEnabled: boolean;
+  videoMethod?: VideoEmbeddingMethod;
 }
 
 export interface EmbeddingStats {
