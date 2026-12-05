@@ -212,8 +212,8 @@ function AttentionSection({ attention }: { attention: TasteProfileData["attentio
         What holds your attention
       </h2>
       <p className="text-sm text-zinc-500 dark:text-zinc-400">
-        Of the posts you open, which tags get a long look ({seconds}&nbsp;s or more, or a video watched that long)
-        far more or less often than usual{ready ? ` (${Math.round(attention.baseRate * 100)}% of posts)` : ""}.
+        Of the posts you open, which tags get a long look ({seconds}&nbsp;s or more per visit, watching a video
+        included) far more or less often than usual{ready ? ` (${Math.round(attention.baseRate * 100)}% of posts)` : ""}.
       </p>
       {!ready ? (
         <CollectingCard

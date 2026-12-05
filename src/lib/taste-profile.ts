@@ -23,7 +23,7 @@
 
 import type { Prisma } from "@/generated/prisma/client";
 import { prisma } from "@/lib/db";
-import { findNearestByVector, getEmbeddingVectorsForPosts } from "@/lib/embeddings/store";
+import { findSeenNonFavoritesNear, getEmbeddingVectorsForPosts } from "@/lib/embeddings/store";
 import {
   FEED_CONFIG,
   SIGNAL_COLLAPSE_OVERFETCH,
@@ -128,7 +128,7 @@ const PROFILE_CONFIG = {
   },
   /** "What holds your attention": opened posts → a long look. */
   attention: {
-    /** Average attentive time per deliberate visit (or video watched) that counts as a long look. */
+    /** Average attentive time per deliberate visit (video playback included) that counts as a long look. */
     longLookMs: 10_000,
     minMeasured: 150,
     minLongLooks: 20,
@@ -136,13 +136,14 @@ const PROFILE_CONFIG = {
   },
   /** Per theme: favorites against similar-looking posts seen and not favorited. */
   lookalikes: {
-    /** Nearest posts to a theme's centroid considered as its look-alikes... */
-    neighbors: 300,
     /**
-     * ...of which only those at least as close to the favorites' mean as
-     * this quantile of the favorites themselves: inside the theme's region.
+     * Look-alikes are seen, unfavorited posts at least as close to the
+     * favorites' mean as this quantile of the favorites themselves: inside
+     * the theme's region...
      */
     memberQuantile: 0.1,
+    /** ...the nearest this many of them (bounds the tag load). */
+    maxLookalikes: 500,
     /** Themes with fewer favorites than this get no contrast. */
     minFavorites: 5,
     minSeen: 30,
@@ -445,7 +446,7 @@ export async function computeTasteProfile(
     : [];
   const [clusters, opens, attention] = await Promise.all([
     embeddingConfig && groups.length > 0
-      ? addLookalikeContrast(groups, fitted!, embeddingConfig, new Set(favorites.map((row) => row.postId)), new Set(memberIds), tags, tagIdsByPost)
+      ? addLookalikeContrast(groups, fitted!, embeddingConfig, new Set(memberIds), tags, tagIdsByPost)
       : Promise.resolve(groups.map((group) => group.summary)),
     computeOpens(),
     computeAttention(),
@@ -532,15 +533,17 @@ async function computeOpens(): Promise<TasteProfileData["opens"]> {
  * "What holds your attention". Population: posts opened deliberately with
  * at least one measured deliberate visit (paged visits are left out: paging
  * past a page is not a choice to leave). Hit: average attentive time per
- * such visit, or video watched, of at least longLookMs.
+ * deliberate visit of at least longLookMs. Attentive time already runs
+ * while a video plays (see isAttending), so video needs no separate rule;
+ * videoWatchedMs is summed over all visits, paged ones included, and would
+ * turn five 2 s visits into one "long look".
  */
 async function computeAttention(): Promise<TasteProfileData["attention"]> {
   const config = PROFILE_CONFIG.attention;
   const [totals] = await prisma.$queryRaw<{ total: bigint; hits: bigint }[]>`
     SELECT count(*) AS total,
            count(*) FILTER (WHERE
-             ("dwellMs" - "pagedDwellMs")::float / ("dwellVisits" - "pagedDwellVisits") >= ${config.longLookMs}
-             OR "videoWatchedMs" >= ${config.longLookMs}) AS hits
+             ("dwellMs" - "pagedDwellMs")::float / ("dwellVisits" - "pagedDwellVisits") >= ${config.longLookMs}) AS hits
     FROM "PostView"
     WHERE "viewCount" > 0 AND "dwellVisits" > "pagedDwellVisits"
   `;
@@ -553,8 +556,7 @@ async function computeAttention(): Promise<TasteProfileData["attention"]> {
   const rows = await prisma.$queryRaw<TagRateRow[]>`
     WITH population AS (
       SELECT "postId",
-             (("dwellMs" - "pagedDwellMs")::float / ("dwellVisits" - "pagedDwellVisits") >= ${config.longLookMs}
-               OR "videoWatchedMs" >= ${config.longLookMs}) AS hit
+             ("dwellMs" - "pagedDwellMs")::float / ("dwellVisits" - "pagedDwellVisits") >= ${config.longLookMs} AS hit
       FROM "PostView"
       WHERE "viewCount" > 0 AND "dwellVisits" > "pagedDwellVisits"
     )
@@ -574,16 +576,16 @@ async function computeAttention(): Promise<TasteProfileData["attention"]> {
 
 /**
  * For each theme with enough favorites: its favorites against the posts
- * nearest its centroid that were seen (card impression, open, or paged
- * onto) and are neither favorites nor taste members. Look-alikes the user
- * never saw say nothing about choice, so they are left out; a theme with
- * too few seen look-alikes gets an empty contrast and its progress.
+ * inside its region (see favoriteRegion) that were seen (card impression,
+ * open, or paged onto) and are neither favorites nor taste members.
+ * Look-alikes the user never saw say nothing about choice, so they are left
+ * out; a theme with too few seen look-alikes gets an empty contrast and its
+ * progress.
  */
 async function addLookalikeContrast(
   groups: ReturnType<typeof summarizeClusterGroups>,
   fitted: { members: TasteMember[]; vectors: Float32Array },
   embeddingConfig: NonNullable<Awaited<ReturnType<typeof resolveEmbeddingConfig>>["config"]>,
-  favoriteIds: ReadonlySet<number>,
   memberIds: ReadonlySet<number>,
   tags: Map<number, TagInfo>,
   tagIdsByPost: Map<number, number[]>
@@ -599,34 +601,21 @@ async function addLookalikeContrast(
       ? favoriteRegion(group.cluster.favoritePostIds, rowByPost, fitted.vectors, embeddingConfig.dimensions, config.memberQuantile)
       : null
   );
+  const excludeIds = [...memberIds];
   const neighborhoods = await Promise.all(
-    regions.map(async (region) => {
-      if (!region) return [];
-      const neighbors = await findNearestByVector({
-        vector: region.direction,
-        config: embeddingConfig,
-        limit: config.neighbors,
-      });
-      return neighbors.filter((neighbor) => neighbor.score >= region.floor);
-    })
+    regions.map((region) =>
+      region
+        ? findSeenNonFavoritesNear({
+            vector: region.direction,
+            config: embeddingConfig,
+            minScore: region.floor,
+            excludeIds,
+            limit: config.maxLookalikes,
+          })
+        : Promise.resolve([])
+    )
   );
-  const candidateIds = [
-    ...new Set(
-      neighborhoods.flatMap((neighbors) =>
-        neighbors.map((neighbor) => neighbor.postId).filter((id) => !favoriteIds.has(id) && !memberIds.has(id))
-      )
-    ),
-  ];
-  const seenRows =
-    candidateIds.length > 0
-      ? await prisma.$queryRaw<{ postId: number }[]>`
-          SELECT "postId" FROM "PostImpression" WHERE "postId" = ANY(${candidateIds}::int[])
-          UNION
-          SELECT "postId" FROM "PostView" WHERE "postId" = ANY(${candidateIds}::int[])
-        `
-      : [];
-  const seen = new Set(seenRows.map((row) => Number(row.postId)));
-  const lookalikeIds = candidateIds.filter((id) => seen.has(id));
+  const lookalikeIds = [...new Set(neighborhoods.flatMap((neighbors) => neighbors.map((neighbor) => neighbor.postId)))];
   const missingTags = lookalikeIds.filter((id) => !tagIdsByPost.has(id));
   for (const row of await loadPostTags(missingTags)) {
     if (isProvenanceTag(row.name)) continue;
@@ -640,9 +629,7 @@ async function addLookalikeContrast(
 
   return groups.map((group, index) => {
     if (!eligible[index] || !regions[index]) return group.summary;
-    const lookalikes = neighborhoods[index]
-      .map((neighbor) => neighbor.postId)
-      .filter((id) => seen.has(id) && !favoriteIds.has(id) && !memberIds.has(id));
+    const lookalikes = neighborhoods[index].map((neighbor) => neighbor.postId);
     const enough = sufficiency(lookalikes.length, config.minSeen);
     return {
       ...group.summary,

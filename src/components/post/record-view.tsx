@@ -5,6 +5,7 @@ import {
   consumePagingNavigation,
   createAttentionMeter,
   isAttending,
+  isVideoAdvancing,
   msSinceInput,
   pickVisible,
   sendBeaconJson,
@@ -60,7 +61,7 @@ export function RecordView({ hash, arrival }: { hash: string; arrival?: ViewArri
     const visible = () => document.visibilityState === "visible";
     let video: HTMLVideoElement | null = null;
 
-    const videoPlaying = () => video !== null && !video.paused && !video.ended;
+    const videoPlaying = () => isVideoAdvancing(video);
     const attending = () =>
       isAttending({
         visible: visible(),

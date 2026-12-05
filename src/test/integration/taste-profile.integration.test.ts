@@ -274,6 +274,71 @@ describe('taste profile (Integration)', () => {
       expect(attention.higher[0]).toMatchObject({ total: 60, hits: 50 });
     }, 120_000);
 
+    it('judges a long look per deliberate visit: summed short video visits or paged playback are not one', async () => {
+      const prisma = getTestPrisma();
+      // 300 deliberately opened posts. 30 "encased" ones get real long looks (20 s per visit).
+      const ids = await bulkPosts(300, (i) => ['latex', ...(i <= 60 ? ['encased'] : [])]);
+      await prisma.favorite.create({ data: { postId: ids[0] } });
+      await prisma.postView.createMany({
+        data: ids.map((postId, index) => {
+          if (index < 30) return { postId, dwellVisits: 1, dwellMs: 20_000 };
+          if (index >= 60 && index < 90) {
+            // Five 2 s video visits: 10 s of video in total, never a long look in one visit.
+            return { postId, viewCount: 5, dwellVisits: 5, dwellMs: 10_000, videoWatchedMs: 10_000 };
+          }
+          if (index >= 90 && index < 110) {
+            // One short deliberate visit, plus 30 s of video played while paging past it later.
+            return { postId, dwellVisits: 2, dwellMs: 32_000, pagedViewCount: 1, pagedDwellVisits: 1, pagedDwellMs: 30_000, videoWatchedMs: 30_000 };
+          }
+          return { postId, dwellVisits: 1, dwellMs: 2_000 };
+        }),
+      });
+
+      await refreshTasteProfile({ force: true });
+      const { attention } = (await getLatestTasteProfile())!.data;
+      expect(attention.measured).toMatchObject({ have: 300, enough: true });
+      expect(attention.longLooks).toMatchObject({ have: 30, enough: true });
+    }, 120_000);
+
+    it('finds seen look-alikes even when more than a neighbour page of favorites lies closer', async () => {
+      const prisma = getTestPrisma();
+      await enableEmbeddings();
+      const near = (jitter: number) => {
+        const vector = axis(0);
+        vector[3] = jitter;
+        return vector;
+      };
+      // The rest of the library (other content), so "maid" is distinctive and the theme's
+      // k-means slices merge into one theme instead of 16 untagged ones.
+      await prisma.post.createMany({
+        data: Array.from({ length: 1500 }, (_, index) => ({
+          hash: (index + 1).toString(16).padStart(64, '0'),
+          hydrusFileId: 900_000 + index,
+          mimeType: 'image/png',
+          extension: '.png',
+          fileSize: 1,
+          width: 1,
+          height: 1,
+          importedAt: new Date(),
+        })),
+      });
+      // 400 favorites spread over jitter 0..0.05 around their mean (0.025); 40 seen look-alikes at
+      // 0.040..0.044, inside the region (the favorites' floor sits ~0.0225 from the mean) but
+      // behind ~320 closer favorites: more than a 300-post neighbour page.
+      const favorites = await bulkPosts(400, () => ['maid']);
+      for (const [index, id] of favorites.entries()) await embed(id, near((index / 400) * 0.05));
+      await prisma.favorite.createMany({ data: favorites.map((postId) => ({ postId })) });
+      const lookalikes = await bulkPosts(40, () => ['maid']);
+      for (const [index, id] of lookalikes.entries()) await embed(id, near(0.04 + index / 10_000));
+      await prisma.postImpression.createMany({ data: lookalikes.map((postId) => ({ postId, surface: 'GALLERY' })) });
+
+      await refreshTasteProfile({ force: true });
+      const { clusters } = (await getLatestTasteProfile())!.data;
+      expect(clusters).toHaveLength(1);
+      expect(clusters[0].favoriteCount).toBe(400);
+      expect(clusters[0].contrast?.seen).toMatchObject({ have: 40, enough: true });
+    }, 300_000);
+
     it('contrasts a theme\'s favorites with similar posts that were seen, ignoring unseen ones', async () => {
       const prisma = getTestPrisma();
       await enableEmbeddings();

@@ -3,6 +3,7 @@ import {
   IDLE_AFTER_MS,
   IMPRESSION_THRESHOLDS,
   isCardSeenEnough,
+  isVideoAdvancing,
   pickVisible,
   MAX_TICK_MS,
   PAGING_MARK_TTL_MS,
@@ -164,5 +165,20 @@ describe("pickVisible", () => {
     expect(pickVisible([hidden])).toBeNull();
     const legacy: { id: string; checkVisibility?: () => boolean } = { id: "old browser" };
     expect(pickVisible([legacy])).toBe(legacy);
+  });
+});
+
+describe("isVideoAdvancing", () => {
+  const playing = { paused: false, ended: false, seeking: false, readyState: 4 };
+  it("counts playback that is moving", () => {
+    expect(isVideoAdvancing(playing)).toBe(true);
+    expect(isVideoAdvancing({ ...playing, readyState: 3 })).toBe(true);
+  });
+  it("does not count buffering, seeking, pause, end or no video", () => {
+    expect(isVideoAdvancing({ ...playing, readyState: 2 })).toBe(false); // waiting for data
+    expect(isVideoAdvancing({ ...playing, seeking: true })).toBe(false);
+    expect(isVideoAdvancing({ ...playing, paused: true })).toBe(false);
+    expect(isVideoAdvancing({ ...playing, ended: true })).toBe(false);
+    expect(isVideoAdvancing(null)).toBe(false);
   });
 });

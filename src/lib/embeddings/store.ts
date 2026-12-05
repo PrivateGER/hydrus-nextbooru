@@ -644,6 +644,63 @@ export async function findNearestByVector(options: {
 }
 
 /**
+ * Posts the user has seen (a card impression, or any visit) that are not
+ * favorites and not in `excludeIds`, with raw cosine similarity to `vector`
+ * of at least `minScore`, nearest first, at most `limit`.
+ *
+ * For the taste profile's per-theme look-alikes. Deliberately an exact scan
+ * over the seen set rather than an ANN page filtered afterwards: in a theme
+ * with many favorites, the nearest page can be all favorites, hiding every
+ * seen look-alike behind them. The seen set is bounded by browsing history
+ * and the scan runs in the background job, never on a request.
+ */
+export async function findSeenNonFavoritesNear(options: {
+  vector: ArrayLike<number>;
+  config: EmbeddingConfig;
+  minScore: number;
+  excludeIds: number[];
+  limit: number;
+}): Promise<{ postId: number; score: number }[]> {
+  const { config } = options;
+  if (!isSupportedEmbeddingDimensions(config.dimensions)) {
+    throw new Error("Unsupported embedding dimensions for vector search");
+  }
+  const embedding = validateEmbeddingVector(Array.from(options.vector), config.dimensions);
+  const vector = toVectorLiteral(embedding);
+  const vectorTypeSql = vectorType(config.dimensions);
+  const limit = Math.max(1, Math.floor(options.limit));
+  const excludeIds = options.excludeIds.filter((id) => Number.isInteger(id));
+
+  const rows = await prisma.$queryRaw<{ postId: number; score: number }[]>`
+    WITH seen AS (
+      SELECT "postId" FROM "PostImpression"
+      UNION
+      SELECT "postId" FROM "PostView"
+    ),
+    scored AS (
+      SELECT
+        pe."postId",
+        (1 - (pe.embedding::${vectorTypeSql} <=> ${vector}::${vectorTypeSql}))::float8 AS score
+      FROM seen
+      JOIN "PostEmbedding" pe ON pe."postId" = seen."postId"
+      WHERE pe."baseUrl" = ${config.baseUrl}
+        AND pe.model = ${config.model}
+        AND pe.dimensions = ${config.dimensions}
+        AND pe."imageMaxResolution" IN (${config.imageMaxResolution}, ${EMBEDDING_VIDEO_MAX_RESOLUTION})
+        AND pe.status = 'COMPLETE'::"EmbeddingStatus"
+        AND pe.embedding IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM "Favorite" f WHERE f."postId" = pe."postId")
+        AND NOT (pe."postId" = ANY(${excludeIds}::int[]))
+    )
+    SELECT "postId", score FROM scored
+    WHERE score >= ${options.minScore}
+    ORDER BY score DESC, "postId"
+    LIMIT ${limit}
+  `;
+  return rows.map((row) => ({ postId: Number(row.postId), score: Number(row.score) }));
+}
+
+/**
  * Compute each candidate's maximum raw cosine similarity to the supplied
  * reference posts. Candidates without a COMPLETE computable pair are absent.
  * Each statement compares at most 1,000 candidates with 200 references.

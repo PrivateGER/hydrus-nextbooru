@@ -42,6 +42,20 @@ export function isCardSeenEnough(entry: {
   return entry.viewportHeight !== null && entry.visibleHeight >= entry.viewportHeight * IMPRESSION_VISIBLE_RATIO;
 }
 
+/** HTMLMediaElement.HAVE_FUTURE_DATA: enough is buffered to keep playing. */
+const HAVE_FUTURE_DATA = 3;
+
+/**
+ * Whether a video's playback is actually advancing. An unpaused video that
+ * is buffering or seeking still reports `paused === false`; counting that
+ * as watching would credit a slow connection with watch time.
+ */
+export function isVideoAdvancing(
+  video: { paused: boolean; ended: boolean; seeking: boolean; readyState: number } | null,
+): boolean {
+  return video !== null && !video.paused && !video.ended && !video.seeking && video.readyState >= HAVE_FUTURE_DATA;
+}
+
 /**
  * The first candidate actually rendered on screen. Cached pages (<Activity>)
  * and the group reader can hold another, hidden element for the same post.
