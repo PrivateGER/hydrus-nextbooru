@@ -139,6 +139,7 @@ model Post {
   feedDismissal   FeedDismissal?
   feedSwipe       FeedSwipe?
   view            PostView?
+  impressions     PostImpression[]
 
   @@index([rating])
   @@index([importedAt])
@@ -462,6 +463,48 @@ enum FeedSwipeAction {
   SKIP
 }
 
+/// Where a post card was shown when it counted as seen.
+enum ImpressionSurface {
+  GALLERY
+  SEARCH
+  FEED
+  TREE
+}
+
+/// A post card that stayed on screen long enough to have been seen (see
+/// @/components/impression-tracker), aggregated per post and surface so the
+/// table is bounded by the library size. Seen-but-not-opened is the taste
+/// profile's main negative signal.
+model PostImpression {
+  postId      Int
+  post        Post              @relation(fields: [postId], references: [id], onDelete: Cascade)
+  surface     ImpressionSurface
+  count       Int               @default(1)
+  firstSeenAt DateTime          @default(now())
+  lastSeenAt  DateTime          @default(now())
+
+  @@id([postId, surface])
+  @@index([lastSeenAt(sort: Desc)])
+}
+
+/// Background-computed explanation of the "For You" taste model
+/// (@/lib/taste-profile): the feed's taste members clustered and mapped back
+/// to tags and example posts. The newest row is shown; a few older ones are
+/// kept as history.
+model TasteProfile {
+  id           Int      @id @default(autoincrement())
+  computedAt   DateTime @default(now())
+  durationMs   Int
+  /// Fingerprint of the favorites, dismissals and embedding config it was built from.
+  signalKey    String
+  /// Embedding config the clusters were fitted in; null when embeddings are off.
+  embeddingKey String?
+  /// Cluster centroids as little-endian float32 rows, to warm-start the next fit.
+  centroids    Bytes?
+  /// Versioned profile payload (TasteProfileData in @/lib/taste-profile).
+  data         Json
+}
+
 // Implicit engagement signal: opening a post's detail page records a view.
 // A weak, recency-decayed positive signal for the "For You" feed — repeated
 // views of the same post read as stronger interest (viewCount). Recorded
@@ -472,6 +515,24 @@ model PostView {
   viewCount    Int      @default(1)
   firstViewedAt DateTime @default(now())
   lastViewedAt DateTime @default(now())
+  /// Arrivals by paging (prev/next, swipe, arrow keys, the group reader) rather
+  /// than by choosing the post. Not counted in viewCount: paging through a
+  /// 50-page set is not 50 choices. A row created by paging has viewCount 0.
+  pagedViewCount Int    @default(0)
+  lastPagedAt  DateTime?
+  /// Attentive time on the post across visits, ms: visible, and either recent
+  /// input or a playing video (each visit capped; see @/lib/engagement).
+  dwellMs      Int      @default(0)
+  /// Longest single visit, ms.
+  maxDwellMs   Int      @default(0)
+  /// Reported visits. A visit ends when the tab is hidden, so leaving and
+  /// coming back counts twice.
+  dwellVisits  Int      @default(0)
+  /// The part of dwellMs / dwellVisits from paged arrivals.
+  pagedDwellMs Int      @default(0)
+  pagedDwellVisits Int  @default(0)
+  /// Time the post's video played while visible, summed across visits, ms.
+  videoWatchedMs Int    @default(0)
 
   @@index([lastViewedAt(sort: Desc)])
 }

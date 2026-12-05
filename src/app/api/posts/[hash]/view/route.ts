@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { resolvePostForMutation } from "@/lib/post-route";
-import { recordPostView } from "@/lib/views";
+import { parseViewArrival, recordPostView } from "@/lib/views";
 
 const RATE_LIMIT_CONFIG = {
   prefix: "post-view",
@@ -14,13 +14,22 @@ interface RouteParams {
 
 /**
  * Record an implicit view of the post (idempotent create, incrementing
- * counter). Fired once client-side when the detail page mounts, so bot/prefetch
- * SSR passes do not inflate the count.
+ * counter). Fired client-side the first time the detail page is visible, so
+ * bot/prefetch SSR passes and tabs opened in the background and never looked
+ * at do not count. Optional body `{ via: "open" | "paged" }` (see
+ * @/lib/views); no body is an open.
  */
 export async function POST(request: NextRequest, { params }: RouteParams) {
   const resolved = await resolvePostForMutation(request, params, RATE_LIMIT_CONFIG);
   if ("response" in resolved) return resolved.response;
 
-  await recordPostView(resolved.postId);
+  let body: unknown = null;
+  try {
+    const text = await request.text();
+    body = text ? JSON.parse(text) : null;
+  } catch {
+    body = null;
+  }
+  await recordPostView(resolved.postId, parseViewArrival(body));
   return NextResponse.json({ recorded: true });
 }

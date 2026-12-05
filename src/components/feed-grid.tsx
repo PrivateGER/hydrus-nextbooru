@@ -33,6 +33,7 @@ export function FeedGrid({ posts }: FeedGridProps) {
     <PostGrid
       posts={visible.map((post) => ({ ...post, favorited: false }))}
       onDismiss={handleDismiss}
+      impressionSurface="feed"
     />
   );
 }
