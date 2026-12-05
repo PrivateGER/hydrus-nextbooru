@@ -2,6 +2,7 @@
 
 import { useEffect } from "react";
 import { useRouter } from "next/navigation";
+import { markPagingNavigation } from "@/lib/engagement-client";
 
 interface KeyboardNavigationProps {
   /** Full destination URL for the previous post (may carry ?in= group context). */
@@ -36,12 +37,14 @@ export function KeyboardNavigation({
         case "ArrowLeft":
         case "a":
           if (prevUrl) {
+            markPagingNavigation();
             router.push(prevUrl);
           }
           break;
         case "ArrowRight":
         case "d":
           if (nextUrl) {
+            markPagingNavigation();
             router.push(nextUrl);
           }
           break;

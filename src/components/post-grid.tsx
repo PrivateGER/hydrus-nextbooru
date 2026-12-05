@@ -3,6 +3,8 @@
 import { useEffect, useState } from "react";
 import { PostCard, LayoutMode } from "./post-card";
 import type { PostSummary } from "@/types/post";
+import type { ImpressionSurfaceName } from "@/lib/engagement-client";
+import { ImpressionTracker } from "./impression-tracker";
 
 interface Post extends PostSummary {
   favorited?: boolean;
@@ -17,11 +19,13 @@ interface PostGridProps {
    * string rather than a builder function so server components can pass it.
    */
   postHrefQuery?: string;
+  /** Count cards seen on this surface (taste signals, see @/lib/engagement); omit to not track. */
+  impressionSurface?: ImpressionSurfaceName;
 }
 
 const LAYOUT_STORAGE_KEY = "booru-layout-mode";
 
-export function PostGrid({ posts, onDismiss, postHrefQuery }: PostGridProps) {
+export function PostGrid({ posts, onDismiss, postHrefQuery, impressionSurface }: PostGridProps) {
   const [layout, setLayout] = useState<LayoutMode>("masonry");
 
   useEffect(() => {
@@ -71,6 +75,31 @@ export function PostGrid({ posts, onDismiss, postHrefQuery }: PostGridProps) {
     );
   }
 
+  const cards = (
+    <div
+      className={
+        layout === "masonry"
+          ? "columns-2 gap-3 sm:columns-3 md:columns-4 lg:columns-5 xl:columns-6"
+          : "grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6"
+      }
+    >
+      {posts.map((post) => (
+        <PostCard
+          key={post.hash}
+          hash={post.hash}
+          width={post.width}
+          height={post.height}
+          blurhash={post.blurhash}
+          mimeType={post.mimeType}
+          layout={layout}
+          favorited={post.favorited}
+          onDismiss={onDismiss}
+          href={postHrefQuery ? `/post/${post.hash}?${postHrefQuery}` : undefined}
+        />
+      ))}
+    </div>
+  );
+
   return (
     <div>
       {/* Layout toggle */}
@@ -106,28 +135,11 @@ export function PostGrid({ posts, onDismiss, postHrefQuery }: PostGridProps) {
       </div>
 
       {/* Posts */}
-      <div
-        className={
-          layout === "masonry"
-            ? "columns-2 gap-3 sm:columns-3 md:columns-4 lg:columns-5 xl:columns-6"
-            : "grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6"
-        }
-      >
-        {posts.map((post) => (
-          <PostCard
-            key={post.hash}
-            hash={post.hash}
-            width={post.width}
-            height={post.height}
-            blurhash={post.blurhash}
-            mimeType={post.mimeType}
-            layout={layout}
-            favorited={post.favorited}
-            onDismiss={onDismiss}
-            href={postHrefQuery ? `/post/${post.hash}?${postHrefQuery}` : undefined}
-          />
-        ))}
-      </div>
+      {impressionSurface ? (
+        <ImpressionTracker surface={impressionSurface}>{cards}</ImpressionTracker>
+      ) : (
+        cards
+      )}
     </div>
   );
 }

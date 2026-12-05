@@ -23,6 +23,7 @@ import {
   stepPage,
 } from "@/lib/reader";
 import { buildPostUrl } from "@/lib/post-navigation";
+import { RecordView } from "@/components/post/record-view";
 
 export interface ReaderPage {
   hash: string;
@@ -486,6 +487,9 @@ export function MangaReader({ groupId, title, pages, initialPage }: MangaReaderP
         </Link>
       </div>
 
+      {/* Each page shown counts as a paged arrival with its own dwell (taste signals, @/lib/engagement). */}
+      <RecordView hash={current.hash} arrival="paged" />
+
       {/* Media area */}
       <div className="relative min-h-0 flex-1">
         {/* Blurhash placeholder fills the viewport behind the image */}
@@ -508,6 +512,7 @@ export function MangaReader({ groupId, title, pages, initialPage }: MangaReaderP
             <video
               key={current.hash}
               ref={videoRef}
+              data-post-video={current.hash}
               src={fileUrl(current)}
               controls
               playsInline

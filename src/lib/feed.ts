@@ -1184,7 +1184,8 @@ async function buildFeedUnsafe(
     }),
     prisma.feedDismissal.findMany({ select: { postId: true } }),
     prisma.postView.findMany({
-      where: { post: { favorite: { is: null }, feedDismissal: { is: null } } },
+      // viewCount 0: only ever paged onto (see @/lib/views), never chosen.
+      where: { viewCount: { gt: 0 }, post: { favorite: { is: null }, feedDismissal: { is: null } } },
       orderBy: { lastViewedAt: "desc" },
       take: baseConfig.viewSeedCount * SIGNAL_COLLAPSE_OVERFETCH,
       select: {

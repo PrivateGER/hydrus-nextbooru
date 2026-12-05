@@ -300,7 +300,7 @@ export async function computeTasteProfile(
       select: { postId: true, favoritedAt: true, post: { select: { hash: true } } },
     }),
     prisma.postView.findMany({
-      where: { post: { favorite: { is: null }, feedDismissal: { is: null } } },
+      where: { viewCount: { gt: 0 }, post: { favorite: { is: null }, feedDismissal: { is: null } } },
       orderBy: { lastViewedAt: "desc" },
       take: config.viewSeedCount * SIGNAL_COLLAPSE_OVERFETCH,
       select: {

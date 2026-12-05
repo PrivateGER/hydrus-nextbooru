@@ -6,6 +6,7 @@ import { PhotoIcon, HeartIcon, XMarkIcon } from "@heroicons/react/24/outline";
 import { HeartIcon as HeartSolidIcon } from "@heroicons/react/24/solid";
 import { BlurhashImage } from "./blurhash-image";
 import { useFavoriteToggle } from "@/hooks/use-favorite-toggle";
+import { useImpressionRef } from "./impression-tracker";
 
 export type LayoutMode = "masonry" | "grid";
 
@@ -38,6 +39,7 @@ export function PostCard({ hash, width, height, blurhash, mimeType, layout = "ma
   const loadedRef = useRef(false); // Track loaded state for timeout callback
 
   const { favorited: fav, pending: favPending, toggle: toggleFavorite } = useFavoriteToggle(hash, favorited ?? false);
+  const impressionRef = useImpressionRef(hash);
   const [dismissPending, setDismissPending] = useState(false);
 
   const handleDismiss = async (event: React.MouseEvent) => {
@@ -197,6 +199,7 @@ export function PostCard({ hash, width, height, blurhash, mimeType, layout = "ma
 
   return (
     <Link
+      ref={impressionRef}
       href={href ?? `/post/${hash}`}
       className={`group relative block overflow-hidden rounded-lg bg-zinc-200 dark:bg-zinc-800 transition-transform hover:scale-[1.02] hover:ring-2 hover:ring-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-zinc-900 ${
         isMasonry ? "mb-3 break-inside-avoid" : ""
