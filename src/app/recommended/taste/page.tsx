@@ -7,7 +7,7 @@ import { TagCategory } from "@/generated/prisma/enums";
 import { prisma } from "@/lib/db";
 import { postCardSelect } from "@/lib/post-select";
 import { getLatestTasteProfile } from "@/lib/taste-profile";
-import type { TagLift, TasteProfileCluster } from "@/lib/taste-analysis";
+import { isNumericTagName, type TagLift, type TasteProfileCluster } from "@/lib/taste-analysis";
 import { Filmstrip } from "@/components/filmstrip";
 import { ThumbnailCard } from "@/components/thumbnail-card";
 import { TagLiftList } from "@/components/taste/tag-lift-list";
@@ -27,6 +27,8 @@ const CATEGORY_ORDER: { category: TagCategory; label: string }[] = [
 ];
 const OVERALL_TAGS_PER_CATEGORY = 10;
 const CLUSTER_LABEL_TAGS = 3;
+/** Groups smaller than this are too few posts to say anything; they are counted, not shown. */
+const MIN_SHOWN_CLUSTER_POSTS = 5;
 
 type PostCard = Awaited<ReturnType<typeof loadPosts>>[number];
 
@@ -46,7 +48,10 @@ function formatAge(date: Date, now: number): string {
 }
 
 function clusterLabel(cluster: TasteProfileCluster): string {
-  const names = cluster.tags.slice(0, CLUSTER_LABEL_TAGS).map((tag) => tag.name.replace(/_/g, " "));
+  const names = cluster.tags
+    .filter((tag) => !isNumericTagName(tag.name))
+    .slice(0, CLUSTER_LABEL_TAGS)
+    .map((tag) => tag.name.replace(/_/g, " "));
   return names.length > 0 ? names.join(" · ") : "Untagged mix";
 }
 
@@ -179,6 +184,8 @@ async function TasteContent() {
 
   const { snapshot, postsById, age } = view;
   const { data } = snapshot;
+  const shownClusters = data.clusters.filter((cluster) => cluster.memberCount >= MIN_SHOWN_CLUSTER_POSTS);
+  const hiddenClusters = data.clusters.filter((cluster) => cluster.memberCount < MIN_SHOWN_CLUSTER_POSTS);
   if (data.memberCount === 0) {
     return (
       <div className="flex flex-col items-center justify-center gap-3 py-20 text-zinc-500 dark:text-zinc-400">
@@ -219,14 +226,28 @@ async function TasteContent() {
               your taste, which is also roughly its share of the For You feed.
             </p>
           </div>
-          {data.clusters.map((cluster, index) => (
+          {shownClusters.map((cluster, index) => (
             <ClusterCard key={index} cluster={cluster} rank={index + 1} postsById={postsById} />
           ))}
+          {hiddenClusters.length > 0 && (
+            <p className="text-sm text-zinc-500 dark:text-zinc-400">
+              Plus {plural(hiddenClusters.length, "small group")} of{" "}
+              {plural(hiddenClusters.reduce((sum, cluster) => sum + cluster.memberCount, 0), "post")}, too
+              few to describe.
+            </p>
+          )}
         </div>
       ) : (
         <p className="rounded-lg border border-dashed border-zinc-300 p-4 text-sm text-zinc-500 dark:border-zinc-700 dark:text-zinc-400">
           Visual groups need image embeddings, and none of your favorites has one yet. Enable
           embeddings in the admin panel to see them.
+        </p>
+      )}
+
+      {data.avoided.length === 0 && data.dismissalCount > 0 && (
+        <p className="text-sm text-zinc-500 dark:text-zinc-400">
+          You have marked {plural(data.dismissalCount, "post")} not interested; with a few more, this
+          page can also show what you tend to avoid.
         </p>
       )}
 

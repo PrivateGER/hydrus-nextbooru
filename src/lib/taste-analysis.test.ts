@@ -5,6 +5,8 @@ import {
   collectionShare,
   groupLookalikes,
   higherShare,
+  isNumericTagName,
+  isProvenanceTag,
   liftTags,
   packCentroids,
   summarizeClusters,
@@ -127,6 +129,60 @@ describe("liftTags", () => {
     expect(
       liftTags(posts(10), tagIdsByPost, tags, collectionShare(TOTAL_POSTS), { ...OPTIONS, limit: 1 }),
     ).toHaveLength(1);
+  });
+});
+
+describe("alias collapsing", () => {
+  const tags = tagMap([
+    [1, "1226496843208486912", 18, TagCategory.ARTIST],
+    [2, "abscord_orvus", 18, TagCategory.ARTIST],
+    [3, "abscord 🔞", 18, TagCategory.ARTIST],
+    [4, "mind control", 18],
+    [5, "rare a", 3],
+    [6, "rare b", 3],
+  ]);
+  const byPost = new Map<number, number[]>();
+  posts(6).forEach(({ postId }) => byPost.set(postId, [1, 2, 3, 4]));
+  posts(3, 50).forEach(({ postId }) => byPost.set(postId, [5, 6]));
+  const set = [...posts(6), ...posts(3, 50), ...posts(20, 100)];
+
+  it("folds same-category tags on the same posts into one entry named by a non-numeric alias", () => {
+    const lifted = liftTags(set, byPost, tags, collectionShare(TOTAL_POSTS), OPTIONS);
+    const artist = lifted.filter((tag) => tag.category === TagCategory.ARTIST);
+    expect(artist).toHaveLength(1);
+    expect(isNumericTagName(artist[0].name)).toBe(false);
+    expect([artist[0].name, ...(artist[0].aliases ?? [])].sort()).toEqual(
+      ["1226496843208486912", "abscord 🔞", "abscord_orvus"].sort(),
+    );
+    // Same posts, different category: kept apart.
+    expect(lifted.find((tag) => tag.name === "mind control")?.aliases).toBeUndefined();
+  });
+
+  it("leaves tags that only coincide on a few posts apart", () => {
+    const names = liftTags(set, byPost, tags, collectionShare(TOTAL_POSTS), OPTIONS).map((tag) => tag.name);
+    expect(names).toEqual(expect.arrayContaining(["rare a", "rare b"]));
+  });
+});
+
+describe("isProvenanceTag", () => {
+  it("flags import and source metadata but not content tags", () => {
+    for (const name of [
+      "hydl-import-time:2025-11-20 00:14:50.124485",
+      "hydl-src-site:deviantart",
+      "site:twitter",
+      "tweet id:1234",
+      "gelbooru id:99",
+      "pixiv work:123",
+      "pixiv-member-name:foo",
+      "title:some title",
+      "page:3",
+      "filename:img.png",
+    ]) {
+      expect(isProvenanceTag(name), name).toBe(true);
+    }
+    for (const name of ["tweet hashtag:latex", "species:fox", "gimp mask", "nurse hood:no", "6+ females"]) {
+      expect(isProvenanceTag(name), name).toBe(false);
+    }
   });
 });
 

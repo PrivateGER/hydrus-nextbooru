@@ -52,10 +52,10 @@ async function enableEmbeddings() {
 /**
  * Two visual groups of favorites: four recent maid illustrations by one
  * artist (axis 0) and four older cosplay videos (axis 1), plus a library of
- * unrelated posts and three dismissals that share the liked "maid" tag but
- * also carry "gore".
+ * unrelated posts and `dismissalCount` dismissals that share the liked
+ * "liked everywhere" tag but also carry "gore".
  */
-async function seedLibrary() {
+async function seedLibrary(dismissalCount = 10) {
   const prisma = getTestPrisma();
   const now = Date.now();
   const illustrations = [];
@@ -75,7 +75,7 @@ async function seedLibrary() {
     filler.push(await createPostWithTags(prisma, ['scenery', i < 2 ? 'maid' : 'landscape']));
   }
   const dismissed = [];
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < dismissalCount; i++) {
     dismissed.push(await createPostWithTags(prisma, ['liked everywhere', 'gore']));
   }
 
@@ -117,7 +117,7 @@ describe('taste profile (Integration)', () => {
     expect(snapshot).not.toBeNull();
     const data = snapshot!.data;
 
-    expect(data).toMatchObject({ memberCount: 8, favoriteCount: 8, viewCount: 0, embeddedCount: 8, dismissalCount: 3 });
+    expect(data).toMatchObject({ memberCount: 8, favoriteCount: 8, viewCount: 0, embeddedCount: 8, dismissalCount: 10 });
     expect(data.clusters).toHaveLength(2);
 
     // Recent favorites weigh more, so the illustrations come first.
@@ -139,6 +139,14 @@ describe('taste profile (Integration)', () => {
 
     // "liked everywhere" is on every dismissal but also on every favorite.
     expect(data.avoided.map((tag) => tag.name)).toEqual(['gore']);
+  });
+
+  it('names nothing as avoided from too few dismissals', async () => {
+    await seedLibrary(3);
+    await refreshTasteProfile();
+    const data = (await getLatestTasteProfile())!.data;
+    expect(data.dismissalCount).toBe(3);
+    expect(data.avoided).toEqual([]);
   });
 
   it('skips recomputing while favorites and dismissals are unchanged, and recomputes when they change', async () => {

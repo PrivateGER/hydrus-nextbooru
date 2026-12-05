@@ -10,7 +10,8 @@ export function formatLift(lift: number): string {
 
 export function tagLiftTitle(tag: TagLift, setLabel: string): string {
   const percent = Math.round(tag.share * 100);
-  return `On ${percent}% of ${setLabel} (${tag.count} post${tag.count === 1 ? "" : "s"}), ${formatLift(tag.lift)} as often as expected`;
+  const summary = `On ${percent}% of ${setLabel} (${tag.count} post${tag.count === 1 ? "" : "s"}), ${formatLift(tag.lift)} as often as expected`;
+  return tag.aliases && tag.aliases.length > 0 ? `${summary}. Same posts as: ${tag.aliases.join(", ")}` : summary;
 }
 
 interface TagLiftListProps {

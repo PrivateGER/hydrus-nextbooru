@@ -38,6 +38,7 @@ import { fitTasteModel, normalizeRows, type TasteMember, type TasteModel } from 
 import {
   collectionShare,
   higherShare,
+  isProvenanceTag,
   liftTags,
   packCentroids,
   summarizeClusters,
@@ -89,6 +90,8 @@ export const TASTE_PROFILE_SCHEDULE = {
 const PROFILE_CONFIG = {
   /** Newest dismissals analyzed. */
   maxDismissals: 2000,
+  /** Fewer dismissals than this say too little to name what is avoided (two of four posts is chance). */
+  minDismissals: 10,
   exemplarCount: 8,
   /** Clusters whose top-5 tags overlap with Jaccard >= 0.5 are shown as one theme. */
   mergeOverlap: 0.5,
@@ -275,7 +278,12 @@ async function signalFingerprint(embeddingKey: string | null): Promise<string> {
   ].join("|");
 }
 
-async function computeTasteProfile(
+/**
+ * Compute a profile from the current signals without storing it. `warmStart`
+ * seeds the fit with earlier centroids (null fits from scratch). Exported for
+ * diagnostics, e.g. checking a profile against a read-only database.
+ */
+export async function computeTasteProfile(
   embeddingConfig: Awaited<ReturnType<typeof resolveEmbeddingConfig>>["config"],
   warmStart: Float32Array | null
 ): Promise<{ data: TasteProfileData; centroids: Uint8Array<ArrayBuffer> | null }> {
@@ -349,6 +357,7 @@ async function computeTasteProfile(
   const tags = new Map<number, TagInfo>();
   const tagIdsByPost = new Map<number, number[]>();
   for (const row of tagRows) {
+    if (isProvenanceTag(row.name)) continue;
     if (!tags.has(row.tagId)) {
       tags.set(row.tagId, {
         id: row.tagId,
@@ -386,13 +395,16 @@ async function computeTasteProfile(
       )
     : [];
   const overall = liftTags(weightedMembers, tagIdsByPost, tags, collection, PROFILE_CONFIG.overallTags);
-  const avoided = liftTags(
-    dismissalIds.map((postId) => ({ postId, weight: 1 })),
-    tagIdsByPost,
-    tags,
-    higherShare(tagShares(weightedMembers, tagIdsByPost), collection),
-    PROFILE_CONFIG.avoidedTags
-  );
+  const avoided =
+    dismissalIds.length < PROFILE_CONFIG.minDismissals
+      ? []
+      : liftTags(
+          dismissalIds.map((postId) => ({ postId, weight: 1 })),
+          tagIdsByPost,
+          tags,
+          higherShare(tagShares(weightedMembers, tagIdsByPost), collection),
+          PROFILE_CONFIG.avoidedTags
+        );
 
   return {
     data: {

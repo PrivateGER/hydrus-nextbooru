@@ -23,6 +23,12 @@ export interface TagLift {
   tagId: number;
   name: string;
   category: TagCategory;
+  /**
+   * Other tags of the same category on exactly the same posts of the set,
+   * folded into this one (an artist's handle and numeric id, a tag and its
+   * translation). Absent when there are none.
+   */
+  aliases?: string[];
   /** Weighted share of the set's posts that carry the tag (0..1). */
   share: number;
   /** How many times more common the tag is in the set than in the reference (smoothed). */
@@ -53,6 +59,26 @@ export interface TagLiftOptions {
 
 const MIN_REFERENCE_SHARE = 1e-6;
 
+/**
+ * Namespaces Hydrus import tools and downloaders use for where a file came
+ * from rather than what it shows (`hydl-import-time:…`, `tweet id:…`,
+ * `site:twitter`, `title:…`). They are unmapped, so they land in GENERAL, and
+ * since one import batch or source often supplies a whole theme they would
+ * otherwise top the lift ranking.
+ */
+const PROVENANCE_NAMESPACE =
+  /^(?:hydl-[a-z-]+|[a-z]+ id|[a-z]+-(?:illust|member|user)-(?:id|name)|title|filename|page|chapter|pool|thread|site|source|url|https?|pixiv (?:work|profile)|reddit user|language|year|deprecated):/;
+
+/** Whether a tag records a file's provenance (import batch, source site, ids) rather than its content. */
+export function isProvenanceTag(name: string): boolean {
+  return PROVENANCE_NAMESPACE.test(name);
+}
+
+/** Whether a tag name is only digits (e.g. a numeric account id used as an artist tag). */
+export function isNumericTagName(name: string): boolean {
+  return /^\d+$/.test(name.trim());
+}
+
 /** Four significant digits: plenty for display, and keeps the stored JSON small. */
 function round(value: number): number {
   return Number(value.toPrecision(4));
@@ -76,7 +102,7 @@ export function liftTags(
   referenceShare: (tag: TagInfo) => number,
   options: TagLiftOptions,
 ): TagLift[] {
-  const { totalWeight, weightByTag, countByTag } = accumulateTags(posts, tagIdsByPost);
+  const { totalWeight, weightByTag, countByTag, postsByTag } = accumulateTags(posts, tagIdsByPost);
   if (totalWeight <= 0) return [];
   const prior = Math.max(0, options.prior);
 
@@ -109,7 +135,50 @@ export function liftTags(
       right.lift.count - left.lift.count ||
       left.lift.name.localeCompare(right.lift.name),
   );
-  return scored.slice(0, Math.max(0, options.limit)).map((entry) => entry.lift);
+  return collapseAliases(scored.map((entry) => entry.lift), postsByTag).slice(
+    0,
+    Math.max(0, options.limit),
+  );
+}
+
+/**
+ * Fewest shared posts before identical post sets count as aliases: on two or
+ * three posts, unrelated tags coincide all the time.
+ */
+const MIN_ALIAS_POSTS = 5;
+
+/**
+ * Fold tags of one category that sit on exactly the same posts (at least
+ * {@link MIN_ALIAS_POSTS}) into a single entry at the position of the
+ * highest-ranked one, named after the highest-ranked non-numeric name.
+ */
+function collapseAliases(lifts: readonly TagLift[], postsByTag: ReadonlyMap<number, string>): TagLift[] {
+  const groups = new Map<string, TagLift[]>();
+  const order: string[] = [];
+  for (const lift of lifts) {
+    const key =
+      lift.count >= MIN_ALIAS_POSTS
+        ? `${lift.category}|${postsByTag.get(lift.tagId) ?? lift.tagId}`
+        : `tag|${lift.tagId}`;
+    const group = groups.get(key);
+    if (group) {
+      group.push(lift);
+    } else {
+      groups.set(key, [lift]);
+      order.push(key);
+    }
+  }
+  return order.map((key) => {
+    const group = groups.get(key)!;
+    if (group.length === 1) return group[0];
+    const preferred = group.find((lift) => !isNumericTagName(lift.name)) ?? group[0];
+    return {
+      ...group[0],
+      tagId: preferred.tagId,
+      name: preferred.name,
+      aliases: group.filter((lift) => lift !== preferred).map((lift) => lift.name),
+    };
+  });
 }
 
 /** Weighted share of a set's posts carrying each tag, and the set's total weight. */
@@ -128,10 +197,17 @@ export function tagShares(
 function accumulateTags(
   posts: readonly WeightedPost[],
   tagIdsByPost: ReadonlyMap<number, readonly number[]>,
-): { totalWeight: number; weightByTag: Map<number, number>; countByTag: Map<number, number> } {
+): {
+  totalWeight: number;
+  weightByTag: Map<number, number>;
+  countByTag: Map<number, number>;
+  /** Ids of the posts carrying each tag, joined in set order: equal strings mean equal post sets. */
+  postsByTag: Map<number, string>;
+} {
   let totalWeight = 0;
   const weightByTag = new Map<number, number>();
   const countByTag = new Map<number, number>();
+  const postsByTag = new Map<number, string>();
   const seenPosts = new Set<number>();
   for (const post of posts) {
     if (!(post.weight > 0) || seenPosts.has(post.postId)) continue;
@@ -141,9 +217,11 @@ function accumulateTags(
     for (const tagId of tagIds) {
       weightByTag.set(tagId, (weightByTag.get(tagId) ?? 0) + post.weight);
       countByTag.set(tagId, (countByTag.get(tagId) ?? 0) + 1);
+      const carriers = postsByTag.get(tagId);
+      postsByTag.set(tagId, carriers === undefined ? String(post.postId) : `${carriers},${post.postId}`);
     }
   }
-  return { totalWeight, weightByTag, countByTag };
+  return { totalWeight, weightByTag, countByTag, postsByTag };
 }
 
 /** A tag's rate in the whole collection, from the precomputed `Tag.postCount`. */
