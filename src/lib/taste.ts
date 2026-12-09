@@ -390,6 +390,37 @@ export function allocateAcrossClusters<T extends { id: number }>(
     quotas.set(cluster, (quotas.get(cluster) ?? 0) + 1);
   }
 
+  // The floor promises every cluster with candidates a place on each page.
+  // Rounding alone cannot keep that promise once the floored shares sum to
+  // more than the page has room for after normalization (many small clusters
+  // beside one dominant one): each floored quota then rounds down to 0 and
+  // there are fewer remainder slots than such clusters. Those left without a
+  // slot take one from whichever cluster currently holds the most.
+  if (config.floorShare > 0 && clusters.length <= pageSize) {
+    for (let index = 0; index < clustersByMass.length; index += 1) {
+      const cluster = clustersByMass[index];
+      if (
+        (quotas.get(cluster) ?? 0) > 0 ||
+        (rankedByCluster.get(cluster)?.length ?? 0) === 0
+      ) {
+        continue;
+      }
+      let donor = -1;
+      for (let other = 0; other < clustersByMass.length; other += 1) {
+        const candidate = clustersByMass[other];
+        const quota = quotas.get(candidate) ?? 0;
+        if (quota > 1 && (donor === -1 || quota > (quotas.get(donor) ?? 0))) {
+          donor = candidate;
+        }
+      }
+      if (donor === -1) {
+        break;
+      }
+      quotas.set(donor, (quotas.get(donor) ?? 0) - 1);
+      quotas.set(cluster, 1);
+    }
+  }
+
   const cursors = new Map<number, number>();
   const takenIds = new Set<number>();
   const takenGroups = new Set<number>();

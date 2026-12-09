@@ -457,6 +457,57 @@ describe("allocateAcrossClusters", () => {
     ).toEqual([2, 1, 0, 1]);
   });
 
+  it("gives every cluster with candidates a slot per page beside one dominant cluster", () => {
+    // Fifteen floored clusters: each rounds down to 0 and only eleven
+    // remainder slots exist, so rounding alone leaves four without a place.
+    const ranked = new Map(
+      Array.from({ length: 16 }, (_, cluster) => [cluster, items(cluster * 1000 + 1, 100)]),
+    );
+    // Cluster 7 has mass but nothing to show; it must not take a slot.
+    ranked.set(7, []);
+    const masses = new Map(
+      Array.from({ length: 16 }, (_, cluster) => [cluster, cluster === 0 ? 1000 : 1]),
+    );
+
+    const allocated = allocateAcrossClusters(ranked, masses, new Map(), {
+      pageSize: 48,
+      pageCount: 2,
+      floorShare: 0.02,
+    });
+
+    expect(allocated).toHaveLength(96);
+    for (const page of [allocated.slice(0, 48), allocated.slice(48)]) {
+      const perCluster = new Map<number, number>();
+      for (const entry of page) perCluster.set(entry.cluster, (perCluster.get(entry.cluster) ?? 0) + 1);
+      expect([...perCluster.keys()].sort((a, b) => a - b)).toEqual(
+        Array.from({ length: 16 }, (_, cluster) => cluster).filter((cluster) => cluster !== 7),
+      );
+      // The slots came out of the dominant cluster's share, one each.
+      for (let cluster = 1; cluster < 16; cluster += 1) {
+        if (cluster !== 7) expect(perCluster.get(cluster)).toBe(1);
+      }
+      expect(perCluster.get(0)).toBe(34);
+    }
+  });
+
+  it("leaves quotas alone without a floor", () => {
+    const ranked = new Map(
+      Array.from({ length: 16 }, (_, cluster) => [cluster, items(cluster * 1000 + 1, 100)]),
+    );
+    const masses = new Map(
+      Array.from({ length: 16 }, (_, cluster) => [cluster, cluster === 0 ? 1000 : 1]),
+    );
+
+    const allocated = allocateAcrossClusters(ranked, masses, new Map(), {
+      pageSize: 48,
+      pageCount: 1,
+      floorShare: 0,
+    });
+
+    // Purely proportional: 47.3 slots to the dominant cluster, whose remainder also wins the last one.
+    expect(allocated.filter((entry) => entry.cluster === 0)).toHaveLength(48);
+  });
+
   it("renormalizes floors across many tiny clusters to one page", () => {
     const clusterCount = 100;
     const ranked = new Map(
