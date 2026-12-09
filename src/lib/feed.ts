@@ -1046,6 +1046,30 @@ async function loadMemberNeighbors(
 }
 
 /**
+ * The first `cap` of a cluster's ranked candidates that could each be shown.
+ * The feed shows one post per group, so a candidate in a group that a
+ * better-ranked one already represents is dropped rather than counted: the
+ * pages of a few large sets would otherwise use up the cap and leave the
+ * cluster short of posts it can show.
+ */
+export function capCandidates<T extends { id: number }>(
+  ranked: readonly T[],
+  cap: number,
+  groupIdsByPostId: ReadonlyMap<number, number[]>
+): T[] {
+  const kept: T[] = [];
+  const keptGroups = new Set<number>();
+  for (const candidate of ranked) {
+    if (kept.length >= cap) break;
+    const groupIds = groupIdsByPostId.get(candidate.id) ?? [];
+    if (groupIds.some((groupId) => keptGroups.has(groupId))) continue;
+    for (const groupId of groupIds) keptGroups.add(groupId);
+    kept.push(candidate);
+  }
+  return kept;
+}
+
+/**
  * "favorites" retrieval: each cluster's candidates are its members' own
  * nearest neighbors. A neighbor is eligible when it is not excluded and its
  * calibrated similarity to that member clears the member gate; eligible
@@ -1101,10 +1125,28 @@ async function retrieveFromMembers(
           .slice(0, perMember),
       })
     );
-    candidatesByCluster.set(
-      cluster.index,
-      rankMemberNeighbors(neighborhoods, config).slice(0, candidateCap)
-    );
+    candidatesByCluster.set(cluster.index, rankMemberNeighbors(neighborhoods, config));
+  }
+
+  // Only a cluster over the cap needs its candidates' groups, and most
+  // builds have none.
+  const overCap = [...candidatesByCluster.values()].filter(
+    (candidates) => candidates.length > candidateCap
+  );
+  if (overCap.length > 0) {
+    const groupRows = await prisma.postGroup.findMany({
+      where: { postId: { in: [...new Set(overCap.flat().map((candidate) => candidate.id))] } },
+      select: { postId: true, groupId: true },
+    });
+    const groupIdsByPostId = new Map<number, number[]>();
+    for (const { postId, groupId } of groupRows) {
+      const groupIds = groupIdsByPostId.get(postId);
+      if (groupIds) groupIds.push(groupId);
+      else groupIdsByPostId.set(postId, [groupId]);
+    }
+    for (const [cluster, candidates] of candidatesByCluster) {
+      candidatesByCluster.set(cluster, capCandidates(candidates, candidateCap, groupIdsByPostId));
+    }
   }
   return { baseline, candidatesByCluster };
 }
@@ -1610,26 +1652,30 @@ async function buildFeedUnsafe(
     // every slot taste could not fill). Taste is allocated on its own, enough
     // for every page in full; each page then takes its exploration and fills
     // the rest of its slots with taste. Cluster quotas are laid out per
-    // allocation page, so when exploration will take its slots on most pages
-    // the allocation page is the taste part of a page: with full-size
-    // allocation pages a feed page would cut across them, and a small
-    // cluster's one slot would land on some pages twice and on others never.
+    // allocation page, so each allocation page is the taste part of one feed
+    // page: with full-size allocation pages a feed page that holds
+    // exploration would cut across them, and a small cluster's one slot
+    // would land on some pages twice and on others never. Exploration is
+    // handed out from the first page on until it runs out, so later pages
+    // can be all taste.
     const pageSize = Math.max(0, Math.floor(config.pageSize));
     const pageCount = Math.max(0, Math.floor(config.pageCount));
     const explorePerPage = Math.round(pageSize * exploreShare);
-    const exploreFillsMostPages = explore.length * 2 >= explorePerPage * pageCount;
-    const tastePageSize =
-      explorePerPage > 0 && exploreFillsMostPages
-        ? Math.max(1, pageSize - explorePerPage)
-        : pageSize;
+    const tastePageSizes: number[] = [];
+    for (let page = 0, exploreLeft = explore.length; page < pageCount; page++) {
+      const exploreOnPage = Math.min(explorePerPage, exploreLeft, pageSize - 1);
+      exploreLeft -= exploreOnPage;
+      tastePageSizes.push(pageSize - exploreOnPage);
+    }
     const dedupeKeyByPostId = perceptualKeyByPostId(postRows);
     const allocated = allocateAcrossClusters(
       rankedByCluster,
       massByCluster,
       groupIdsByPostId,
       {
-        pageSize: tastePageSize,
-        pageCount: Math.ceil((pageSize * pageCount) / tastePageSize),
+        pageSize,
+        pageCount,
+        pageSizes: tastePageSizes,
         floorShare: config.floorShare,
       },
       dedupeKeyByPostId

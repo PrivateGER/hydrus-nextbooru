@@ -306,6 +306,11 @@ export interface AllocationConfig {
   pageSize: number;
   pageCount: number;
   floorShare: number;
+  /**
+   * Size of each page where pages differ (a page that gives some of its
+   * slots to something else); a page past the end of the list has `pageSize`.
+   */
+  pageSizes?: readonly number[];
 }
 
 /**
@@ -360,63 +365,84 @@ export function allocateAcrossClusters<T extends { id: number }>(
     shareTotal += share;
   }
 
-  const quotas = new Map<number, number>();
-  const quotaOrder: { cluster: number; fraction: number; mass: number }[] = [];
-  let assignedSlots = 0;
-  for (let index = 0; index < clusters.length; index += 1) {
-    const cluster = clusters[index];
-    const idealQuota = ((shares.get(cluster) ?? 0) / shareTotal) * pageSize;
-    const baseQuota = Math.floor(idealQuota);
-    quotas.set(cluster, baseQuota);
-    assignedSlots += baseQuota;
-    quotaOrder.push({
-      cluster,
-      fraction: idealQuota - baseQuota,
-      mass: massFor(cluster),
-    });
-  }
-  quotaOrder.sort(
-    (left, right) =>
-      right.fraction - left.fraction ||
-      right.mass - left.mass ||
-      left.cluster - right.cluster,
-  );
-  for (
-    let remainder = pageSize - assignedSlots, index = 0;
-    remainder > 0;
-    remainder -= 1, index += 1
-  ) {
-    const cluster = quotaOrder[index % quotaOrder.length].cluster;
-    quotas.set(cluster, (quotas.get(cluster) ?? 0) + 1);
-  }
-
-  // The floor promises every cluster with candidates a place on each page.
-  // Rounding alone cannot keep that promise once the floored shares sum to
-  // more than the page has room for after normalization (many small clusters
-  // beside one dominant one): each floored quota then rounds down to 0 and
-  // there are fewer remainder slots than such clusters. Those left without a
-  // slot take one from whichever cluster currently holds the most.
+  const hasCandidates = (cluster: number): boolean =>
+    (rankedByCluster.get(cluster)?.length ?? 0) > 0;
   let clustersWithCandidates = 0;
   for (let index = 0; index < clusters.length; index += 1) {
-    if ((rankedByCluster.get(clusters[index])?.length ?? 0) > 0) {
+    if (hasCandidates(clusters[index])) {
       clustersWithCandidates += 1;
     }
   }
-  if (config.floorShare > 0 && clustersWithCandidates <= pageSize) {
+
+  const quotasBySize = new Map<number, Map<number, number>>();
+  /** Each cluster's slots on a page of `size`. */
+  const quotasFor = (size: number): Map<number, number> => {
+    const known = quotasBySize.get(size);
+    if (known) {
+      return known;
+    }
+    const quotas = new Map<number, number>();
+    quotasBySize.set(size, quotas);
+    const quotaOrder: { cluster: number; fraction: number; mass: number }[] = [];
+    let assignedSlots = 0;
+    for (let index = 0; index < clusters.length; index += 1) {
+      const cluster = clusters[index];
+      const idealQuota = ((shares.get(cluster) ?? 0) / shareTotal) * size;
+      const baseQuota = Math.floor(idealQuota);
+      quotas.set(cluster, baseQuota);
+      assignedSlots += baseQuota;
+      quotaOrder.push({
+        cluster,
+        fraction: idealQuota - baseQuota,
+        mass: massFor(cluster),
+      });
+    }
+    quotaOrder.sort(
+      (left, right) =>
+        right.fraction - left.fraction ||
+        right.mass - left.mass ||
+        left.cluster - right.cluster,
+    );
+    for (
+      let remainder = size - assignedSlots, index = 0;
+      remainder > 0;
+      remainder -= 1, index += 1
+    ) {
+      const cluster = quotaOrder[index % quotaOrder.length].cluster;
+      quotas.set(cluster, (quotas.get(cluster) ?? 0) + 1);
+    }
+
+    // The floor promises every cluster with candidates a place on each page.
+    // Rounding alone cannot keep that promise: many small clusters beside a
+    // dominant one each round down to 0 with fewer remainder slots than
+    // clusters, and a cluster with nothing to show can hold a slot another
+    // needs. A cluster left without a slot takes one, first from a cluster
+    // without candidates (its slot would go unused), then from whichever
+    // cluster holds the most.
+    if (config.floorShare <= 0 || clustersWithCandidates > size) {
+      return quotas;
+    }
     for (let index = 0; index < clustersByMass.length; index += 1) {
       const cluster = clustersByMass[index];
-      if (
-        (quotas.get(cluster) ?? 0) > 0 ||
-        (rankedByCluster.get(cluster)?.length ?? 0) === 0
-      ) {
+      if ((quotas.get(cluster) ?? 0) > 0 || !hasCandidates(cluster)) {
         continue;
       }
       let donor = -1;
+      let donorIsEmpty = false;
       for (let other = 0; other < clustersByMass.length; other += 1) {
         const candidate = clustersByMass[other];
         const quota = quotas.get(candidate) ?? 0;
-        if (quota > 1 && (donor === -1 || quota > (quotas.get(donor) ?? 0))) {
+        const isEmpty = !hasCandidates(candidate);
+        if (quota < (isEmpty ? 1 : 2)) {
+          continue;
+        }
+        if (
+          donor === -1 ||
+          (isEmpty && !donorIsEmpty) ||
+          (isEmpty === donorIsEmpty && quota > (quotas.get(donor) ?? 0))
+        ) {
           donor = candidate;
+          donorIsEmpty = isEmpty;
         }
       }
       if (donor === -1) {
@@ -425,7 +451,8 @@ export function allocateAcrossClusters<T extends { id: number }>(
       quotas.set(donor, (quotas.get(donor) ?? 0) - 1);
       quotas.set(cluster, 1);
     }
-  }
+    return quotas;
+  };
 
   const cursors = new Map<number, number>();
   const takenIds = new Set<number>();
@@ -471,6 +498,11 @@ export function allocateAcrossClusters<T extends { id: number }>(
   };
 
   for (let page = 0; page < pageCount; page += 1) {
+    const size = Math.max(0, Math.floor(config.pageSizes?.[page] ?? pageSize));
+    if (size === 0) {
+      continue;
+    }
+    const quotas = quotasFor(size);
     const selectedByCluster = new Map<number, T[]>();
     let selectedCount = 0;
     for (let index = 0; index < clusters.length; index += 1) {
@@ -488,7 +520,7 @@ export function allocateAcrossClusters<T extends { id: number }>(
       selectedByCluster.set(cluster, selected);
     }
 
-    let unfilledSlots = pageSize - selectedCount;
+    let unfilledSlots = size - selectedCount;
     for (
       let index = 0;
       index < clustersByMass.length && unfilledSlots > 0;

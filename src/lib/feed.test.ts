@@ -57,6 +57,7 @@ vi.mock("@/lib/db", () => ({
 
 import * as taste from "@/lib/taste";
 import {
+  capCandidates,
   FEED_CONFIG,
   buildFeed,
   clearFeedCache,
@@ -1538,6 +1539,64 @@ describe("variety pass and exploration", () => {
       const interests = page.filter((post) => !post.explore).map((post) => Math.floor(post.id / 100));
       expect(interests.sort()).toEqual([1, 2, 3]);
     }
+  });
+
+  it("keeps every interest on the pages after exploration runs out", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    mocks.favoriteFindMany.mockResolvedValue([favorite(1), favorite(2), favorite(3)]);
+    mocks.vectors.mockImplementation(({ postIds }: { postIds: number[] }) =>
+      Promise.resolve(
+        postIds.map((postId) => {
+          const vector = new Float32Array(4);
+          vector[postId - 1] = 1;
+          return { postId, vector };
+        })
+      )
+    );
+    useAxisNeighbors(8);
+    // One exploration post for three pages.
+    mocks.sampleUnseen.mockResolvedValue([901]);
+    mocks.prefixes.mockImplementation(({ postIds }: { postIds: number[] }) =>
+      Promise.resolve(
+        new Map(postIds.filter((id) => id > 900).map((id) => [id, unit([0, 0, 0, 1])] as const))
+      )
+    );
+
+    const feed = await buildFeed({
+      ...TEST_CONFIG,
+      clusterCount: 3,
+      exploreShare: 0.25,
+      pageCount: 3,
+      maxFeedSize: 12,
+    });
+
+    expect(feed).toHaveLength(12);
+    const pages = [feed.slice(0, 4), feed.slice(4, 8), feed.slice(8, 12)];
+    expect(pages.map((page) => page.filter((post) => post.explore).length)).toEqual([1, 0, 0]);
+    for (const page of pages) {
+      const interests = new Set(page.filter((post) => !post.explore).map((post) => Math.floor(post.id / 100)));
+      expect([...interests].sort()).toEqual([1, 2, 3]);
+    }
+  });
+
+  it("caps a cluster's candidates by sets, not by the pages of a few large ones", () => {
+    const ranked = Array.from({ length: 12 }, (_, index) => ({ id: index + 1 }));
+    // Posts 1-4 are pages of set 10, 5-7 of set 20; 8 is in sets 20 and 30; 9 in set 30.
+    const groups = new Map<number, number[]>([
+      ...[1, 2, 3, 4].map((id) => [id, [10]] as [number, number[]]),
+      ...[5, 6, 7].map((id) => [id, [20]] as [number, number[]]),
+      [8, [20, 30]],
+      [9, [30]],
+    ]);
+
+    // One page per set, then ungrouped posts: 9 survives because 8, the only
+    // other holder of set 30, was dropped for set 20 and never claimed it.
+    expect(capCandidates(ranked, 4, groups).map((item) => item.id)).toEqual([1, 5, 9, 10]);
+    // A plain prefix would have been four pages of one set.
+    expect(capCandidates(ranked, 4, new Map()).map((item) => item.id)).toEqual([1, 2, 3, 4]);
+    expect(capCandidates(ranked, 100, groups).map((item) => item.id)).toEqual([1, 5, 9, 10, 11, 12]);
+    expect(capCandidates(ranked, 0, groups)).toEqual([]);
   });
 
   it("adds exploration per page in proportion to the taste posts on it", () => {
