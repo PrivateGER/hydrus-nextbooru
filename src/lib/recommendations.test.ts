@@ -191,13 +191,6 @@ describe("recommendations", () => {
           computedAt: new Date("2026-01-02T00:00:00.000Z"),
           generation: 1,
         },
-        {
-          postId: 10,
-          recommendedId: 4,
-          score: 0.6,
-          computedAt: new Date("2026-01-02T00:00:00.000Z"),
-          generation: 1,
-        },
       ],
       skipDuplicates: true,
     });
@@ -371,6 +364,45 @@ describe("recommendations", () => {
     expect(mockPostRecommendationDeleteMany).toHaveBeenCalledWith({
       where: { postId: 10, generation: { lte: 0 } },
     });
+  });
+
+  it("does not cache a neighbor whose post was deleted after the batch compute", async () => {
+    mockSettingsFindUnique.mockReset().mockResolvedValue(null);
+    mockTransactionQueryRaw.mockReset().mockResolvedValue([]);
+    mockQueryRaw.mockResolvedValueOnce([
+      { source_id: 11, recommended_id: 201, score: 0.7 },
+      { source_id: 11, recommended_id: 202, score: 0.6 },
+      { source_id: 12, recommended_id: 202, score: 0.5 },
+    ]);
+    // Post 202 no longer exists.
+    mockPostFindMany.mockResolvedValueOnce([
+      { id: 201, hash: "hash-201", width: 201, height: 301, blurhash: null, mimeType: "image/png" },
+    ]);
+
+    const neighborhoods = await getTagNeighborhoodsForSeeds([11, 12], 20);
+
+    expect(neighborhoods.get(11)?.map((post) => post.id)).toEqual([201]);
+    expect(neighborhoods.get(12)).toEqual([]);
+    const written = mockPostRecommendationCreateMany.mock.calls[0][0].data as {
+      postId: number;
+      recommendedId: number;
+    }[];
+    expect(written.map((row) => [row.postId, row.recommendedId])).toEqual([[11, 201]]);
+    // The id list is bound as one array parameter, not spliced into the SQL text.
+    expect(mockQueryRaw.mock.calls[0]).toContainEqual([11, 12]);
+  });
+
+  it("writes nothing when every computed neighbor was deleted", async () => {
+    mockSettingsFindUnique.mockReset().mockResolvedValue(null);
+    mockTransactionQueryRaw.mockReset().mockResolvedValue([]);
+    mockQueryRaw.mockResolvedValueOnce([{ recommended_id: 4, score: 0.6 }]);
+    mockPostFindMany.mockResolvedValueOnce([]);
+
+    await expect(getOrComputeRecommendations(10, 20)).resolves.toEqual([]);
+    expect(mockPostRecommendationDeleteMany).toHaveBeenCalledWith({
+      where: { postId: 10, generation: { lte: 0 } },
+    });
+    expect(mockPostRecommendationCreateMany).not.toHaveBeenCalled();
   });
 
   it("returns a computed response without caching it when the tag generation advances", async () => {

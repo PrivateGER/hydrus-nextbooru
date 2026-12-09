@@ -1,11 +1,8 @@
 import { SparklesIcon } from "@heroicons/react/24/outline";
 import { getOrComputeRecommendationsByHash } from "@/lib/recommendations";
 import { getEmbeddingOpenRouterSettings, toEmbeddingConfig } from "@/lib/embeddings/settings";
-import {
-  DEFAULT_EMBEDDING_MIN_SCORE,
-  findRelatedPostsByEmbedding,
-  type EmbeddedRelatedPost,
-} from "@/lib/embeddings/store";
+import { findSemanticallyRelatedPosts } from "@/lib/embeddings/related";
+import type { EmbeddedRelatedPost } from "@/lib/embeddings/store";
 import { RelatedPostsClient } from "./related-posts-client";
 
 interface RelatedPostsProps {
@@ -16,10 +13,9 @@ interface RelatedPostsProps {
 async function getSemanticRelatedPosts(hash: string, limit: number): Promise<EmbeddedRelatedPost[]> {
   try {
     const settings = await getEmbeddingOpenRouterSettings();
-    return findRelatedPostsByEmbedding({
+    return await findSemanticallyRelatedPosts({
       hash,
       limit,
-      minScore: DEFAULT_EMBEDDING_MIN_SCORE,
       config: toEmbeddingConfig(settings),
     });
   } catch (error) {

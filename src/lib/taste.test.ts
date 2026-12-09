@@ -457,6 +457,143 @@ describe("allocateAcrossClusters", () => {
     ).toEqual([2, 1, 0, 1]);
   });
 
+  it("gives every cluster with candidates a slot per page beside one dominant cluster", () => {
+    // Fifteen floored clusters: each rounds down to 0 and only eleven
+    // remainder slots exist, so rounding alone leaves four without a place.
+    const ranked = new Map(
+      Array.from({ length: 16 }, (_, cluster) => [cluster, items(cluster * 1000 + 1, 100)]),
+    );
+    // Cluster 7 has mass but nothing to show; it must not take a slot.
+    ranked.set(7, []);
+    const masses = new Map(
+      Array.from({ length: 16 }, (_, cluster) => [cluster, cluster === 0 ? 1000 : 1]),
+    );
+
+    const allocated = allocateAcrossClusters(ranked, masses, new Map(), {
+      pageSize: 48,
+      pageCount: 2,
+      floorShare: 0.02,
+    });
+
+    expect(allocated).toHaveLength(96);
+    for (const page of [allocated.slice(0, 48), allocated.slice(48)]) {
+      const perCluster = new Map<number, number>();
+      for (const entry of page) perCluster.set(entry.cluster, (perCluster.get(entry.cluster) ?? 0) + 1);
+      expect([...perCluster.keys()].sort((a, b) => a - b)).toEqual(
+        Array.from({ length: 16 }, (_, cluster) => cluster).filter((cluster) => cluster !== 7),
+      );
+      // The slots came out of the dominant cluster's share, one each.
+      for (let cluster = 1; cluster < 16; cluster += 1) {
+        if (cluster !== 7) expect(perCluster.get(cluster)).toBe(1);
+      }
+      expect(perCluster.get(0)).toBe(34);
+    }
+  });
+
+  it("counts only clusters with candidates against the page when reserving slots", () => {
+    // Six clusters on a four-slot page, but only three have anything to show.
+    const ranked = new Map<number, { id: number }[]>([
+      [0, items(1, 20)],
+      [1, []],
+      [2, items(2001, 20)],
+      [3, []],
+      [4, items(4001, 20)],
+      [5, []],
+    ]);
+    const masses = new Map([
+      [0, 1000],
+      [1, 1],
+      [2, 1],
+      [3, 1],
+      [4, 1],
+      [5, 1],
+    ]);
+
+    const allocated = allocateAcrossClusters(ranked, masses, new Map(), {
+      pageSize: 4,
+      pageCount: 1,
+      floorShare: 0.02,
+    });
+
+    expect(allocated.map((entry) => entry.cluster).sort()).toEqual([0, 0, 2, 4]);
+  });
+
+  it("takes a slot from a cluster with nothing to show before leaving one with candidates out", () => {
+    // Six equal clusters on a four-slot page: rounding seats clusters 0-3,
+    // but only 0, 4 and 5 have candidates. No cluster holds two slots.
+    const ranked = new Map<number, { id: number }[]>([
+      [0, items(1, 20)],
+      [1, []],
+      [2, []],
+      [3, []],
+      [4, items(4001, 20)],
+      [5, items(5001, 20)],
+    ]);
+    const masses = new Map(Array.from({ length: 6 }, (_, cluster) => [cluster, 1]));
+
+    const allocated = allocateAcrossClusters(ranked, masses, new Map(), {
+      pageSize: 4,
+      pageCount: 3,
+      floorShare: 0.02,
+    });
+
+    expect(allocated).toHaveLength(12);
+    for (let page = 0; page < 3; page += 1) {
+      const clusters = allocated.slice(page * 4, page * 4 + 4).map((entry) => entry.cluster);
+      expect([...new Set(clusters)].sort()).toEqual([0, 4, 5]);
+    }
+  });
+
+  it("lays quotas out per page when pages differ in size", () => {
+    const ranked = new Map(
+      Array.from({ length: 4 }, (_, cluster) => [cluster, items(cluster * 1000 + 1, 100)]),
+    );
+    const masses = new Map([
+      [0, 100],
+      [1, 1],
+      [2, 1],
+      [3, 1],
+    ]);
+    const pageSizes = [6, 6, 7, 8];
+
+    const allocated = allocateAcrossClusters(ranked, masses, new Map(), {
+      pageSize: 8,
+      pageCount: 5,
+      pageSizes,
+      floorShare: 0.02,
+    });
+
+    // Four listed pages and a fifth at the default size.
+    expect(allocated).toHaveLength(6 + 6 + 7 + 8 + 8);
+    let start = 0;
+    for (const size of [...pageSizes, 8]) {
+      const page = allocated.slice(start, start + size);
+      start += size;
+      expect(new Set(page.map((entry) => entry.cluster)).size).toBe(4);
+      // The dominant cluster gets what the three single slots leave.
+      expect(page.filter((entry) => entry.cluster === 0)).toHaveLength(size - 3);
+    }
+    expect(new Set(allocated.map((entry) => entry.item.id)).size).toBe(allocated.length);
+  });
+
+  it("leaves quotas alone without a floor", () => {
+    const ranked = new Map(
+      Array.from({ length: 16 }, (_, cluster) => [cluster, items(cluster * 1000 + 1, 100)]),
+    );
+    const masses = new Map(
+      Array.from({ length: 16 }, (_, cluster) => [cluster, cluster === 0 ? 1000 : 1]),
+    );
+
+    const allocated = allocateAcrossClusters(ranked, masses, new Map(), {
+      pageSize: 48,
+      pageCount: 1,
+      floorShare: 0,
+    });
+
+    // Purely proportional: 47.3 slots to the dominant cluster, whose remainder also wins the last one.
+    expect(allocated.filter((entry) => entry.cluster === 0)).toHaveLength(48);
+  });
+
   it("renormalizes floors across many tiny clusters to one page", () => {
     const clusterCount = 100;
     const ranked = new Map(

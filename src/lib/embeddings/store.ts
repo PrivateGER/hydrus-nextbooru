@@ -1,3 +1,4 @@
+import pLimit from "p-limit";
 import { Prisma } from "@/generated/prisma/client";
 import { prisma } from "@/lib/db";
 import { EMBEDDING_SUPPORTED_IMAGE_MIMES } from "@/lib/embeddings/mimes";
@@ -84,6 +85,10 @@ const EMBEDDING_PREFIX_POST_CHUNK_SIZE = 2000;
 /** Most posts one exploration sample may return. */
 const UNSEEN_SAMPLE_MAX = 2000;
 const MAX_SIMILARITY_CANDIDATE_CHUNK_SIZE = 1000;
+/** Reference chunks compared at once per candidate chunk in getMaxSimilarityToReferences. */
+const MAX_SIMILARITY_CONCURRENCY = 4;
+/** Most neighbors one seed may ask for in findRelatedPostsByEmbeddingForPosts. */
+const MAX_RELATED_NEIGHBORS_PER_SEED = 50;
 /**
  * Clamp an optional similarity floor to [-1, 1]; null disables it.
  *
@@ -663,8 +668,10 @@ export async function findNearestByVector(options: {
 
 /**
  * Posts the user has seen (a card impression, or any visit) that are not
- * favorites and not in `excludeIds`, with raw cosine similarity to `vector`
- * of at least `minScore`, nearest first, at most `limit`.
+ * favorites, not in a group with a favorite, and not in `excludeIds`, with
+ * raw cosine similarity to `vector` of at least `minScore`, nearest first,
+ * at most `limit`. The other pages of a favorited set were not passed over:
+ * a favorite stands for its whole group, as it does in the feed.
  *
  * For the taste profile's per-theme look-alikes. Deliberately an exact scan
  * over the seen set rather than an ANN page filtered afterwards: in a theme
@@ -708,6 +715,13 @@ export async function findSeenNonFavoritesNear(options: {
         AND pe.status = 'COMPLETE'::"EmbeddingStatus"
         AND pe.embedding IS NOT NULL
         AND NOT EXISTS (SELECT 1 FROM "Favorite" f WHERE f."postId" = pe."postId")
+        AND NOT EXISTS (
+          SELECT 1
+          FROM "PostGroup" own_group
+          JOIN "PostGroup" sibling_group ON sibling_group."groupId" = own_group."groupId"
+          JOIN "Favorite" sibling_favorite ON sibling_favorite."postId" = sibling_group."postId"
+          WHERE own_group."postId" = pe."postId"
+        )
         AND NOT (pe."postId" = ANY(${excludeIds}::int[]))
     )
     SELECT "postId", score FROM scored
@@ -721,7 +735,8 @@ export async function findSeenNonFavoritesNear(options: {
 /**
  * Compute each candidate's maximum raw cosine similarity to the supplied
  * reference posts. Candidates without a COMPLETE computable pair are absent.
- * Each statement compares at most 1,000 candidates with 200 references.
+ * Each statement compares at most 1,000 candidates with 200 references, and
+ * at most {@link MAX_SIMILARITY_CONCURRENCY} statements run at once.
  */
 export async function getMaxSimilarityToReferences(options: {
   candidateIds: number[];
@@ -755,10 +770,11 @@ export async function getMaxSimilarityToReferences(options: {
     referenceChunks.push(options.referenceIds.slice(index, index + 200));
   }
 
+  const limitConcurrency = pLimit(MAX_SIMILARITY_CONCURRENCY);
   for (const candidateIds of candidateChunks) {
     const chunkRows = await Promise.all(
       referenceChunks.map((referenceIds) =>
-        prisma.$queryRaw<{ postId: number; similarity: number }[]>`
+        limitConcurrency(() => prisma.$queryRaw<{ postId: number; similarity: number }[]>`
           SELECT
             candidate.id AS "postId",
             max(
@@ -786,7 +802,7 @@ export async function getMaxSimilarityToReferences(options: {
            AND candidate_embedding.status = 'COMPLETE'::"EmbeddingStatus"
            AND candidate_embedding.embedding IS NOT NULL
           GROUP BY candidate.id
-        `
+        `)
       )
     );
     for (const rows of chunkRows) {
@@ -876,7 +892,7 @@ export async function findRelatedPostsByEmbeddingForPosts(options: {
 }): Promise<Map<number, EmbeddedRelatedPost[]>> {
   const { config } = options;
   const requestedLimit = Number.isFinite(options.limit) ? Math.floor(options.limit) : 10;
-  const limit = Math.min(Math.max(1, requestedLimit), 20);
+  const limit = Math.min(Math.max(1, requestedLimit), MAX_RELATED_NEIGHBORS_PER_SEED);
 
   if (!isSupportedEmbeddingDimensions(config.dimensions)) {
     throw new Error("Unsupported embedding dimensions for vector search");

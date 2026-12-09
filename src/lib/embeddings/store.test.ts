@@ -178,6 +178,40 @@ describe("findRelatedPostsByEmbeddingForPosts", () => {
     vi.restoreAllMocks();
   });
 
+  it("runs at most four reference chunks of a candidate chunk at once", async () => {
+    let running = 0;
+    let peak = 0;
+    mockQueryRaw.mockImplementation(async () => {
+      running += 1;
+      peak = Math.max(peak, running);
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      running -= 1;
+      return [{ postId: 1, similarity: 0.5 }];
+    });
+
+    const similarities = await getMaxSimilarityToReferences({
+      candidateIds: [1],
+      // 2,000 references: ten chunks of 200.
+      referenceIds: Array.from({ length: 2000 }, (_, index) => index + 10),
+      config,
+    });
+
+    expect(mockQueryRaw).toHaveBeenCalledTimes(10);
+    expect(peak).toBe(4);
+    expect(similarities).toEqual(new Map([[1, 0.5]]));
+    mockQueryRaw.mockReset();
+  });
+
+  it("clamps a seed's neighbor limit to 50", async () => {
+    mockQueryRaw.mockResolvedValue([]);
+    await findRelatedPostsByEmbeddingForPosts({ postIds: [1], config, limit: 900 });
+    await findRelatedPostsByEmbeddingForPosts({ postIds: [1], config, limit: 30 });
+    expect(mockQueryRaw.mock.calls[0]).toContain(50);
+    expect(mockQueryRaw.mock.calls[0]).not.toContain(900);
+    expect(mockQueryRaw.mock.calls[1]).toContain(30);
+    mockQueryRaw.mockReset();
+  });
+
   it("rejects the whole call when any chunk fails, after logging the chunk's seeds", async () => {
     const logError = vi.spyOn(aiLog, "error").mockImplementation(() => {});
     mockQueryRaw

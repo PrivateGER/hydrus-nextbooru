@@ -1,3 +1,4 @@
+import { TAG_SIMILARITY_NOISE_PATTERNS } from '@/lib/taste-analysis';
 import { PostgreSqlContainer, StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import { PrismaClient } from '@/generated/prisma/client';
 import { PrismaPg } from '@prisma/adapter-pg';
@@ -232,7 +233,13 @@ export async function recalculateTagStats(): Promise<void> {
   const totalPosts = await p.post.count();
   if (totalPosts > 0) {
     await p.$executeRaw`
-      UPDATE "Tag" SET "idfWeight" = GREATEST(0, LN(${totalPosts}::FLOAT / GREATEST(1, "postCount")))
+      UPDATE "Tag" SET "idfWeight" = CASE
+        WHEN category = 'GENERAL'::"TagCategory"
+          AND name ~ ${TAG_SIMILARITY_NOISE_PATTERNS.provenance}
+          AND name !~ ${TAG_SIMILARITY_NOISE_PATTERNS.creator}
+          THEN 0
+        ELSE GREATEST(0, LN(${totalPosts}::FLOAT / GREATEST(1, "postCount")))
+      END
       WHERE "postCount" > 0
     `;
     await p.$executeRaw`

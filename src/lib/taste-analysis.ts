@@ -74,6 +74,32 @@ export function isProvenanceTag(name: string): boolean {
   return PROVENANCE_NAMESPACE.test(name);
 }
 
+/**
+ * Provenance namespaces that name who made a post (an account id or handle)
+ * rather than where one copy of it came from.
+ */
+const CREATOR_NAMESPACE =
+  /^(?:pixiv id|pixiv profile|reddit user|[a-z]+-(?:member|user)-(?:id|name)):/;
+
+/**
+ * Whether a tag carries no weight in tag similarity (@/lib/recommendations):
+ * provenance that says nothing about a post's content or creator. Two posts
+ * from one import batch or one site are not thereby alike, while two posts
+ * by one account are, so creator ids keep their weight.
+ */
+export function isTagSimilarityNoise(name: string): boolean {
+  return PROVENANCE_NAMESPACE.test(name) && !CREATOR_NAMESPACE.test(name);
+}
+
+/**
+ * {@link isTagSimilarityNoise} as POSIX regular expressions for SQL
+ * (`name ~ provenance AND name !~ creator`); sync applies the rule there.
+ */
+export const TAG_SIMILARITY_NOISE_PATTERNS = {
+  provenance: PROVENANCE_NAMESPACE.source,
+  creator: CREATOR_NAMESPACE.source,
+} as const;
+
 /** Whether a tag name is only digits (e.g. a numeric account id used as an artist tag). */
 export function isNumericTagName(name: string): boolean {
   return /^\d+$/.test(name.trim());

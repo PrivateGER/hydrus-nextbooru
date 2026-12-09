@@ -577,7 +577,8 @@ async function computeAttention(): Promise<TasteProfileData["attention"]> {
 /**
  * For each theme with enough favorites: its favorites against the posts
  * inside its region (see favoriteRegion) that were seen (card impression,
- * open, or paged onto) and are neither favorites nor taste members.
+ * open, or paged onto) and are neither favorites, nor in a set with one, nor
+ * taste members.
  * Look-alikes the user never saw say nothing about choice, so they are left
  * out; a theme with too few seen look-alikes gets an empty contrast and its
  * progress.

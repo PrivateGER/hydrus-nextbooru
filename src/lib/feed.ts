@@ -71,8 +71,18 @@ export interface FeedConfig {
    * Set at runtime in the admin panel (see @/lib/feed-settings).
    */
   retrieval: FeedRetrieval;
-  /** Nearest neighbors kept per taste member in "favorites" retrieval (the store caps this at 20). */
+  /** Nearest eligible neighbors used per taste member in "favorites" retrieval. */
   neighborsPerMember: number;
+  /**
+   * Nearest neighbors fetched (and cached) per taste member. The lists are
+   * fetched without regard to favorites and dismissals so they survive those
+   * writes, which leaves the excess over {@link neighborsPerMember} as
+   * headroom for neighbors that turn out to be excluded: in a dense theme a
+   * favorite's nearest posts are largely other favorites and their set
+   * siblings (measured on prod: a third of the nearest 20 on average, all 20
+   * for some). The store caps this at 50.
+   */
+  neighborWindow: number;
   /** Exponent on a member's recency weight when scoring its neighbors: 0 ignores recency, 1 is linear. */
   memberWeightExponent: number;
   /**
@@ -169,6 +179,7 @@ export interface FeedConfig {
 export const FEED_CONFIG: FeedConfig = {
   retrieval: FEED_SETTING_DEFAULTS.retrieval,
   neighborsPerMember: 20,
+  neighborWindow: 50,
   memberWeightExponent: 0.5,
   neighborRankDecay: 0.85,
   convergenceDecay: 0.5,
@@ -260,6 +271,20 @@ const MEMBER_NEIGHBOR_BATCH = 64;
  * event loop for an order that only matters near the top.
  */
 const DIVERSITY_POOL_FACTOR = 3;
+/**
+ * A cluster's ranked candidates are cut to this many times the feed length
+ * before any per-candidate statement (dismissal radius, post rows, groups,
+ * views). One cluster can fill at most the whole feed; the factor leaves
+ * room for candidates later removed as group siblings, perceptual
+ * duplicates or dismissal look-alikes.
+ */
+const CLUSTER_CANDIDATE_FACTOR = 2;
+/**
+ * Newest dismissals whose look-alikes are removed from the feed. Every
+ * dismissed post stays excluded itself; this bounds the candidates x
+ * dismissals similarity work, as the taste profile's own cap does.
+ */
+const MAX_DISMISSAL_REFERENCES = 2000;
 
 /** Deterministic 32-bit PRNG retained for taste-model reproducibility helpers. */
 export function mulberry32(seed: number): () => number {
@@ -421,8 +446,9 @@ const EXPLORE_CLUSTER = -1;
  * `maxSimilarity`) stays below `maxSimilarity`. That is the part of the
  * library the taste model cannot reach by construction, since every other
  * candidate has to sit near a favorite. Qualifying posts are then ordered
- * farthest-first, each as unlike the earlier picks as possible, so a handful
- * of exploration slots covers several different areas instead of one.
+ * farthest-first starting from the first one, each as unlike the earlier
+ * picks as possible (ties keep sample order), so a handful of exploration
+ * slots covers several different areas instead of one.
  *
  * `prefixById` and the rows of `memberPrefixes` are unit vectors over the
  * same leading dimensions. Scores only encode the order (1 for the first
@@ -438,7 +464,7 @@ export function selectExploration(
   const similarity = options.similarity ?? ((cosine: number) => cosine);
   const memberCount =
     prefixDimensions > 0 ? Math.floor(memberPrefixes.length / prefixDimensions) : 0;
-  const qualifying: { id: number; score: number }[] = [];
+  const qualifying: { id: number }[] = [];
   for (const id of candidateIds) {
     const prefix = prefixById.get(id);
     if (!prefix || prefix.length !== prefixDimensions) continue;
@@ -452,18 +478,37 @@ export function selectExploration(
       if (cosine > nearest) nearest = cosine;
     }
     if (memberCount > 0 && similarity(nearest) >= options.maxSimilarity) continue;
-    qualifying.push({ id, score: 1 });
+    qualifying.push({ id });
   }
-  // Equal relevance turns MMR into farthest-first traversal.
-  const spread = diversifyRanked(qualifying, prefixById, {
-    lambda: 0.5,
-    depth: qualifying.length,
-    similarity,
-  });
-  return spread.map((candidate, rank) => ({
-    id: candidate.id,
-    score: 1 - rank / spread.length,
-  }));
+  // Farthest-first traversal on the RAW cosine: each pick is the candidate
+  // whose nearest earlier pick is farthest away. The mapped similarity is
+  // flat below the model's random-pair baseline, where nearly every pair of
+  // exploration candidates sits, so it cannot tell far apart from unrelated.
+  const vectors = qualifying.map((candidate) => prefixById.get(candidate.id) as Float32Array);
+  const nearestPicked = new Float64Array(qualifying.length).fill(-Infinity);
+  const taken = new Uint8Array(qualifying.length);
+  const spread: number[] = [];
+  for (let step = 0; step < qualifying.length; step++) {
+    let best = -1;
+    for (let index = 0; index < qualifying.length; index++) {
+      if (taken[index] === 0 && (best === -1 || nearestPicked[index] < nearestPicked[best])) {
+        best = index;
+      }
+    }
+    taken[best] = 1;
+    spread.push(qualifying[best].id);
+    const picked = vectors[best];
+    for (let index = 0; index < qualifying.length; index++) {
+      if (taken[index] !== 0) continue;
+      const vector = vectors[index];
+      let cosine = 0;
+      for (let dimension = 0; dimension < prefixDimensions; dimension++) {
+        cosine += vector[dimension] * picked[dimension];
+      }
+      if (cosine > nearestPicked[index]) nearestPicked[index] = cosine;
+    }
+  }
+  return spread.map((id, rank) => ({ id, score: 1 - rank / spread.length }));
 }
 
 /**
@@ -511,8 +556,9 @@ export function spaceExploration<T extends { explore?: true }>(
  * fill their part of a page, exploration shrinks with them (to its share of
  * the taste posts on that page), and once taste is exhausted the feed ends:
  * exploration never takes over a page. Exploration posts that share a group
- * or a dedupe key with any taste post, or with an earlier exploration post,
- * are skipped. Within a page they are spaced evenly ({@link spaceExploration}).
+ * or a dedupe key with a taste post in the result, or with an earlier
+ * exploration post, are skipped; a taste post past the last page blocks
+ * nothing. Within a page they are spaced evenly ({@link spaceExploration}).
  */
 export function interleaveExploration<T extends { id: number; explore?: true }>(
   taste: readonly T[],
@@ -534,49 +580,73 @@ export function interleaveExploration<T extends { id: number; explore?: true }>(
     return [...taste];
   }
   const pageLimit = options.pageCount === undefined ? Infinity : Math.floor(options.pageCount);
-  const takenIds = new Set<number>();
-  const takenGroups = new Set<number>();
-  const takenKeys = new Set<string>();
-  const claim = (item: T): boolean => {
-    const groupIds = options.groupIdsByPostId?.get(item.id) ?? [];
-    const key = options.dedupeKeyByPostId?.get(item.id);
-    if (
-      takenIds.has(item.id) ||
-      groupIds.some((groupId) => takenGroups.has(groupId)) ||
-      (key !== undefined && takenKeys.has(key))
-    ) {
-      return false;
-    }
-    takenIds.add(item.id);
-    for (const groupId of groupIds) takenGroups.add(groupId);
-    if (key !== undefined) takenKeys.add(key);
-    return true;
-  };
-  // Taste posts are already deduplicated among themselves; they all claim first.
-  for (const item of taste) claim(item);
 
-  const result: T[] = [];
-  let tasteCursor = 0;
-  let exploreCursor = 0;
-  for (let page = 0; page < pageLimit && tasteCursor < taste.length; page++) {
-    const tasteLeft = taste.length - tasteCursor;
-    // A full page of taste earns the full exploration allowance; a part-filled
-    // one earns its share of the taste posts it has.
-    const allowed =
-      tasteLeft >= pageSize - explorePerPage
-        ? explorePerPage
-        : Math.min(explorePerPage, Math.round((tasteLeft * share) / (1 - share)));
-    const picked: T[] = [];
-    while (picked.length < allowed && exploreCursor < explore.length) {
-      const candidate = explore[exploreCursor++];
-      if (claim(candidate)) picked.push(candidate);
+  /** Lay out the pages with the first `tasteClaimed` taste posts claiming their groups and keys. */
+  const layOut = (tasteClaimed: number): { result: T[]; tasteUsed: number } => {
+    const takenIds = new Set<number>();
+    const takenGroups = new Set<number>();
+    const takenKeys = new Set<string>();
+    const claim = (item: T): boolean => {
+      const groupIds = options.groupIdsByPostId?.get(item.id) ?? [];
+      const key = options.dedupeKeyByPostId?.get(item.id);
+      if (
+        takenIds.has(item.id) ||
+        groupIds.some((groupId) => takenGroups.has(groupId)) ||
+        (key !== undefined && takenKeys.has(key))
+      ) {
+        return false;
+      }
+      takenIds.add(item.id);
+      for (const groupId of groupIds) takenGroups.add(groupId);
+      if (key !== undefined) takenKeys.add(key);
+      return true;
+    };
+    // Taste posts are already deduplicated among themselves; they claim first.
+    for (let index = 0; index < tasteClaimed; index++) claim(taste[index]);
+
+    const result: T[] = [];
+    let tasteCursor = 0;
+    let exploreCursor = 0;
+    for (let page = 0; page < pageLimit && tasteCursor < taste.length; page++) {
+      const tasteLeft = taste.length - tasteCursor;
+      // A full page of taste earns the full exploration allowance; a part-filled
+      // one earns its share of the taste posts it has.
+      const allowed =
+        tasteLeft >= pageSize - explorePerPage
+          ? explorePerPage
+          : Math.min(explorePerPage, Math.round((tasteLeft * share) / (1 - share)));
+      const picked: T[] = [];
+      while (picked.length < allowed && exploreCursor < explore.length) {
+        const candidate = explore[exploreCursor++];
+        if (claim(candidate)) picked.push(candidate);
+      }
+      const tasteCount = Math.min(tasteLeft, pageSize - picked.length);
+      const pageTaste = taste.slice(tasteCursor, tasteCursor + tasteCount);
+      tasteCursor += tasteCount;
+      result.push(...spaceExploration([...pageTaste, ...picked], pageTaste.length + picked.length));
     }
-    const tasteCount = Math.min(tasteLeft, pageSize - picked.length);
-    const pageTaste = taste.slice(tasteCursor, tasteCursor + tasteCount);
-    tasteCursor += tasteCount;
-    result.push(...spaceExploration([...pageTaste, ...picked], pageTaste.length + picked.length));
+    return { result, tasteUsed: tasteCursor };
+  };
+
+  // Only the taste posts that end up in the result may block an exploration
+  // post, and how many that is depends on how much exploration gets in.
+  // Start from the most taste the pages could hold and shrink the claiming
+  // prefix to what was used, as long as that keeps every used taste post
+  // inside the prefix. Usually it does: fewer claims admit more exploration.
+  // But an exploration post that a dropped claim lets in can itself block
+  // later exploration posts, so a pass may use MORE taste than it claimed,
+  // and its result could then hold an unclaimed taste post next to its
+  // duplicate. The previous pass, whose taste posts all claimed, is kept.
+  let tasteClaimed =
+    pageLimit === Infinity ? taste.length : Math.min(taste.length, pageLimit * pageSize);
+  let laidOut = layOut(tasteClaimed);
+  while (laidOut.tasteUsed < tasteClaimed) {
+    tasteClaimed = laidOut.tasteUsed;
+    const next = layOut(tasteClaimed);
+    if (next.tasteUsed > tasteClaimed) break;
+    laidOut = next;
   }
-  return result;
+  return laidOut.result;
 }
 
 /** Give newly-imported candidates a small, time-decayed first-look window. */
@@ -689,6 +759,8 @@ interface FeedBuildResult {
 interface FeedVectorCache {
   key: string;
   vectors: Map<number, Float32Array>;
+  /** Tail of the fill queue; see {@link loadMemberVectors}. */
+  pending: Promise<void>;
 }
 
 interface FeedCentroidCache {
@@ -867,6 +939,49 @@ async function diversifyClusters(
   }
 }
 
+/**
+ * The stored vector of each listed member that has one, fetching those the
+ * cache lacks. Like {@link loadMemberNeighbors}, the fetch, the eviction of
+ * vectors that belong to no listed member, and the read all happen in one
+ * turn of the cache's queue, and the caller gets a snapshot. Overlapping
+ * builds with different member sets therefore cannot evict a vector between
+ * another build's check for it and its use: a build that found a member
+ * cached, then lost it to an older build's eviction, would fit its model
+ * without that member.
+ */
+async function loadMemberVectors(
+  cache: FeedVectorCache,
+  memberIds: readonly number[],
+  embeddingConfig: EmbeddingConfig
+): Promise<Map<number, Float32Array>> {
+  const fill = cache.pending.then(async () => {
+    const missing = memberIds.filter((postId) => !cache.vectors.has(postId));
+    if (missing.length > 0) {
+      const rows = await getEmbeddingVectorsForPosts({
+        postIds: missing,
+        config: embeddingConfig,
+      });
+      for (const row of rows) cache.vectors.set(row.postId, row.vector);
+    }
+    const wanted = new Set(memberIds);
+    for (const postId of cache.vectors.keys()) {
+      if (!wanted.has(postId)) cache.vectors.delete(postId);
+    }
+    const snapshot = new Map<number, Float32Array>();
+    for (const postId of memberIds) {
+      const vector = cache.vectors.get(postId);
+      if (vector) snapshot.set(postId, vector);
+    }
+    return snapshot;
+  });
+  // The queue only orders fills; a failed fill must not fail the next one.
+  cache.pending = fill.then(
+    () => undefined,
+    () => undefined
+  );
+  return fill;
+}
+
 type MemberNeighbors = readonly { id: number; score: number }[];
 
 /**
@@ -931,6 +1046,30 @@ async function loadMemberNeighbors(
 }
 
 /**
+ * The first `cap` of a cluster's ranked candidates that could each be shown.
+ * The feed shows one post per group, so a candidate in a group that a
+ * better-ranked one already represents is dropped rather than counted: the
+ * pages of a few large sets would otherwise use up the cap and leave the
+ * cluster short of posts it can show.
+ */
+export function capCandidates<T extends { id: number }>(
+  ranked: readonly T[],
+  cap: number,
+  groupIdsByPostId: ReadonlyMap<number, number[]>
+): T[] {
+  const kept: T[] = [];
+  const keptGroups = new Set<number>();
+  for (const candidate of ranked) {
+    if (kept.length >= cap) break;
+    const groupIds = groupIdsByPostId.get(candidate.id) ?? [];
+    if (groupIds.some((groupId) => keptGroups.has(groupId))) continue;
+    for (const groupId of groupIds) keptGroups.add(groupId);
+    kept.push(candidate);
+  }
+  return kept;
+}
+
+/**
  * "favorites" retrieval: each cluster's candidates are its members' own
  * nearest neighbors. A neighbor is eligible when it is not excluded and its
  * calibrated similarity to that member clears the member gate; eligible
@@ -946,7 +1085,10 @@ async function retrieveFromMembers(
   excluded: ReadonlySet<number>,
   config: FeedConfig
 ): Promise<{ baseline: number; candidatesByCluster: CandidatesByCluster }> {
-  const limit = Math.max(1, Math.floor(config.neighborsPerMember));
+  const perMember = Math.max(1, Math.floor(config.neighborsPerMember));
+  const limit = Math.max(perMember, Math.floor(config.neighborWindow));
+  const candidateCap =
+    Math.max(1, Math.floor(config.maxFeedSize)) * CLUSTER_CANDIDATE_FACTOR;
   const neighborKey = `${cacheKey}|${limit}`;
   let cache = globalForTaste.__feedNeighbors;
   if (!cache || cache.key !== neighborKey) {
@@ -979,13 +1121,32 @@ async function retrieveFromMembers(
           .filter(
             (neighbor) =>
               neighbor.score >= config.memberGate && !excluded.has(neighbor.id)
-          ),
+          )
+          .slice(0, perMember),
       })
     );
-    candidatesByCluster.set(
-      cluster.index,
-      rankMemberNeighbors(neighborhoods, config)
-    );
+    candidatesByCluster.set(cluster.index, rankMemberNeighbors(neighborhoods, config));
+  }
+
+  // Only a cluster over the cap needs its candidates' groups, and most
+  // builds have none.
+  const overCap = [...candidatesByCluster.values()].filter(
+    (candidates) => candidates.length > candidateCap
+  );
+  if (overCap.length > 0) {
+    const groupRows = await prisma.postGroup.findMany({
+      where: { postId: { in: [...new Set(overCap.flat().map((candidate) => candidate.id))] } },
+      select: { postId: true, groupId: true },
+    });
+    const groupIdsByPostId = new Map<number, number[]>();
+    for (const { postId, groupId } of groupRows) {
+      const groupIds = groupIdsByPostId.get(postId);
+      if (groupIds) groupIds.push(groupId);
+      else groupIdsByPostId.set(postId, [groupId]);
+    }
+    for (const [cluster, candidates] of candidatesByCluster) {
+      candidatesByCluster.set(cluster, capCandidates(candidates, candidateCap, groupIdsByPostId));
+    }
   }
   return { baseline, candidatesByCluster };
 }
@@ -1117,7 +1278,8 @@ async function rankFallback(
     }),
     config.viewedCandidatePenaltyFloor < 1
       ? prisma.postView.findMany({
-          where: { postId: { in: ids } },
+          // Paged-only rows (viewCount 0) were never opened; see @/lib/views.
+          where: { postId: { in: ids }, viewCount: { gt: 0 } },
           select: { postId: true, lastViewedAt: true },
         })
       : Promise.resolve([]),
@@ -1173,6 +1335,9 @@ async function buildFeedUnsafe(
   useStoredSettings: boolean
 ): Promise<FeedBuildResult> {
   const now = new Date();
+  // One bucket for the whole build: the model seed and the exploration sample
+  // must agree even when the build runs across a bucket boundary.
+  const seedBucket = currentSeedBucket();
   const [favorites, dismissedRows, views, storedSettings] = await Promise.all([
     prisma.favorite.findMany({
       orderBy: { favoritedAt: "desc" },
@@ -1182,7 +1347,10 @@ async function buildFeedUnsafe(
         post: { select: { hash: true } },
       },
     }),
-    prisma.feedDismissal.findMany({ select: { postId: true } }),
+    prisma.feedDismissal.findMany({
+      orderBy: { dismissedAt: "desc" },
+      select: { postId: true },
+    }),
     prisma.postView.findMany({
       // viewCount 0: only ever paged onto (see @/lib/views), never chosen.
       where: { viewCount: { gt: 0 }, post: { favorite: { is: null }, feedDismissal: { is: null } } },
@@ -1268,23 +1436,18 @@ async function buildFeedUnsafe(
     const cacheKey = embeddingConfigKey(embeddingConfig);
     let vectorCache = globalForTaste.__feedVectors;
     if (!vectorCache || vectorCache.key !== cacheKey) {
-      vectorCache = { key: cacheKey, vectors: new Map() };
+      vectorCache = { key: cacheKey, vectors: new Map(), pending: Promise.resolve() };
       globalForTaste.__feedVectors = vectorCache;
       globalForTaste.__feedCentroids = undefined;
     }
-    const missingIds = members
-      .map((member) => member.postId)
-      .filter((postId) => !vectorCache.vectors.has(postId));
-    if (missingIds.length > 0) {
-      const rows = await getEmbeddingVectorsForPosts({
-        postIds: missingIds,
-        config: embeddingConfig,
-      });
-      for (const row of rows) vectorCache.vectors.set(row.postId, row.vector);
-    }
+    const memberVectors = await loadMemberVectors(
+      vectorCache,
+      members.map((member) => member.postId),
+      embeddingConfig
+    );
 
     const embeddedMembers = members.filter((member) =>
-      vectorCache.vectors.has(member.postId)
+      memberVectors.has(member.postId)
     );
     if (embeddedMembers.length === 0) {
       return rankFallback(collapsedFavorites, excluded, now, config, false);
@@ -1293,7 +1456,7 @@ async function buildFeedUnsafe(
       embeddedMembers.length * embeddingConfig.dimensions
     );
     for (let row = 0; row < embeddedMembers.length; row++) {
-      const vector = vectorCache.vectors.get(embeddedMembers[row].postId);
+      const vector = memberVectors.get(embeddedMembers[row].postId);
       if (!vector) continue;
       vectors.set(vector, row * embeddingConfig.dimensions);
     }
@@ -1310,13 +1473,9 @@ async function buildFeedUnsafe(
         minClusterSize: config.minClusterSize,
         maxIterations: config.clusterIterations,
       },
-      currentSeedBucket(),
+      seedBucket,
       warmStart
     );
-    const currentMemberIds = new Set(members.map((member) => member.postId));
-    for (const postId of vectorCache.vectors.keys()) {
-      if (!currentMemberIds.has(postId)) vectorCache.vectors.delete(postId);
-    }
     const centroids = new Float32Array(
       model.clusters.length * embeddingConfig.dimensions
     );
@@ -1356,7 +1515,7 @@ async function buildFeedUnsafe(
           embeddingConfig,
           excluded,
           config,
-          currentSeedBucket()
+          seedBucket
         )
       );
     }
@@ -1372,7 +1531,7 @@ async function buildFeedUnsafe(
       if (allCandidateIds.length > 0) {
         const similarities = await getMaxSimilarityToReferences({
           candidateIds: allCandidateIds,
-          referenceIds: dismissedIds,
+          referenceIds: dismissedIds.slice(0, MAX_DISMISSAL_REFERENCES),
           config: embeddingConfig,
         });
         for (const [cluster, candidates] of candidatesByCluster) {
@@ -1409,7 +1568,8 @@ async function buildFeedUnsafe(
       }),
       config.viewedCandidatePenaltyFloor < 1
         ? prisma.postView.findMany({
-            where: { postId: { in: survivingIds } },
+            // Paged-only rows (viewCount 0) were never opened; see @/lib/views.
+            where: { postId: { in: survivingIds }, viewCount: { gt: 0 } },
             select: { postId: true, lastViewedAt: true },
           })
         : Promise.resolve([]),
@@ -1489,18 +1649,33 @@ async function buildFeedUnsafe(
       });
     }
     // Exploration never enters allocation (there it would be backfilled into
-    // every slot taste could not fill). Taste is allocated exactly as it is
-    // without exploration, enough for every page in full; each page then
-    // takes its exploration and fills the rest of its slots with taste.
+    // every slot taste could not fill). Taste is allocated on its own, enough
+    // for every page in full; each page then takes its exploration and fills
+    // the rest of its slots with taste. Cluster quotas are laid out per
+    // allocation page, so each allocation page is the taste part of one feed
+    // page: with full-size allocation pages a feed page that holds
+    // exploration would cut across them, and a small cluster's one slot
+    // would land on some pages twice and on others never. Exploration is
+    // handed out from the first page on until it runs out, so later pages
+    // can be all taste.
     const pageSize = Math.max(0, Math.floor(config.pageSize));
+    const pageCount = Math.max(0, Math.floor(config.pageCount));
+    const explorePerPage = Math.round(pageSize * exploreShare);
+    const tastePageSizes: number[] = [];
+    for (let page = 0, exploreLeft = explore.length; page < pageCount; page++) {
+      const exploreOnPage = Math.min(explorePerPage, exploreLeft, pageSize - 1);
+      exploreLeft -= exploreOnPage;
+      tastePageSizes.push(pageSize - exploreOnPage);
+    }
     const dedupeKeyByPostId = perceptualKeyByPostId(postRows);
     const allocated = allocateAcrossClusters(
       rankedByCluster,
       massByCluster,
       groupIdsByPostId,
       {
-        pageSize: config.pageSize,
-        pageCount: config.pageCount,
+        pageSize,
+        pageCount,
+        pageSizes: tastePageSizes,
         floorShare: config.floorShare,
       },
       dedupeKeyByPostId
@@ -1510,8 +1685,8 @@ async function buildFeedUnsafe(
       explore,
       {
         pageSize,
-        pageCount: config.pageCount,
-        explorePerPage: Math.round(pageSize * exploreShare),
+        pageCount,
+        explorePerPage,
         exploreShare,
         groupIdsByPostId,
         dedupeKeyByPostId,

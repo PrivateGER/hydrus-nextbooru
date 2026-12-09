@@ -57,6 +57,7 @@ vi.mock("@/lib/db", () => ({
 
 import * as taste from "@/lib/taste";
 import {
+  capCandidates,
   FEED_CONFIG,
   buildFeed,
   clearFeedCache,
@@ -314,6 +315,40 @@ describe("taste-cluster build", () => {
       postIds: [1],
       config: EMBEDDING_CONFIG,
     });
+    fitSpy.mockRestore();
+  });
+
+  it("keeps a cached member in a build that overlaps an older build without that member", async () => {
+    const fitSpy = vi.spyOn(taste, "fitTasteModel");
+    await buildFeed(TEST_CONFIG);
+    // Posts 1 and 2 are cached. An older build (without post 2) and a newer
+    // one (with post 2 again, plus post 11) are both held at their fetches.
+    const release = new Map<number, () => void>();
+    mocks.vectors.mockImplementation(({ postIds }: { postIds: number[] }) => {
+      const rows = postIds.map((postId) => ({ postId, vector: new Float32Array([0, 1, 0, 0]) }));
+      const held = [10, 11].find((postId) => postIds.includes(postId));
+      if (held === undefined) return Promise.resolve(rows);
+      return new Promise((resolve) => release.set(held, () => resolve(rows)));
+    });
+    mocks.favoriteFindMany.mockResolvedValueOnce([favorite(1), favorite(10)]);
+    const older = buildFeed(TEST_CONFIG);
+    await vi.waitFor(() => expect(release.has(10)).toBe(true));
+    mocks.favoriteFindMany.mockResolvedValueOnce([favorite(1), favorite(2), favorite(11)]);
+    const newer = buildFeed(TEST_CONFIG);
+    await vi.waitFor(() => expect(mocks.favoriteFindMany).toHaveBeenCalledTimes(3));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // The older build finishes first and evicts post 2, which it does not know.
+    release.get(10)!();
+    await older;
+    await vi.waitFor(() => expect(release.has(11)).toBe(true));
+    release.get(11)!();
+    await newer;
+
+    const newerMembers = fitSpy.mock.calls
+      .map(([members]) => members.map((member) => member.postId))
+      .find((ids) => ids.includes(11));
+    expect(newerMembers).toEqual([1, 2, 11]);
     fitSpy.mockRestore();
   });
 
@@ -895,7 +930,102 @@ describe("favorites retrieval", () => {
     // Only the dismissal-radius check runs; there is no centroid member gate.
     expect(mocks.maxSimilarity).toHaveBeenCalledTimes(1);
     expect(mocks.maxSimilarity.mock.calls[0][0].referenceIds).toEqual([9]);
-    expect(mocks.related.mock.calls[0][0].limit).toBe(FAVORITES_CONFIG.neighborsPerMember);
+    expect(mocks.related.mock.calls[0][0].limit).toBe(FAVORITES_CONFIG.neighborWindow);
+  });
+
+  it("reaches past a member's excluded nearest neighbors and uses only its nearest eligible ones", async () => {
+    // Member 1's three nearest are another favorite, a dismissed post and a
+    // favorite's group sibling; the window still holds eligible posts behind them.
+    mocks.favoriteFindMany.mockResolvedValue([favorite(1), favorite(2)]);
+    mocks.dismissalFindMany.mockResolvedValue([{ postId: 9 }]);
+    mocks.postGroupFindMany.mockImplementation((args: { where?: { group?: unknown } }) =>
+      Promise.resolve(args.where?.group ? [{ postId: 50 }] : [])
+    );
+    mocks.maxSimilarity.mockImplementation(({ candidateIds }: { candidateIds: number[] }) =>
+      Promise.resolve(new Map(candidateIds.map((id) => [id, 0.1])))
+    );
+    mocks.related.mockImplementation(
+      relatedFrom({
+        1: [[2, 0.99], [9, 0.98], [50, 0.97], [101, 0.9], [102, 0.89], [103, 0.88], [104, 0.87]],
+        2: [],
+      })
+    );
+
+    const feed = await buildFeed({
+      ...FAVORITES_CONFIG,
+      clusterCount: 1,
+      neighborsPerMember: 3,
+      neighborWindow: 7,
+    });
+
+    // Three eligible neighbors, counted after exclusions; 104 is the fourth.
+    expect(feed.map((post) => post.id)).toEqual([101, 102, 103]);
+    expect(mocks.related.mock.calls[0][0].limit).toBe(7);
+    // Rank decay starts at the first ELIGIBLE neighbor, not at the window's head.
+    expect(feed[1].score / feed[0].score).toBeCloseTo(
+      (0.89 * FAVORITES_CONFIG.neighborRankDecay) / 0.9
+    );
+  });
+
+  it("never fetches fewer neighbors than it uses", async () => {
+    mocks.related.mockImplementation(relatedFrom({ 1: [[101, 0.9]], 2: [[201, 0.9]] }));
+    await buildFeed({ ...FAVORITES_CONFIG, neighborsPerMember: 12, neighborWindow: 4 });
+    expect(mocks.related.mock.calls[0][0].limit).toBe(12);
+  });
+
+  it("cuts each cluster's candidates before the per-candidate statements", async () => {
+    // 60 members with 20 distinct neighbors each: 1,200 candidates in one cluster.
+    const members = Array.from({ length: 60 }, (_, index) => index + 1);
+    mocks.favoriteFindMany.mockResolvedValue(members.map(favorite));
+    mocks.dismissalFindMany.mockResolvedValue([{ postId: 9999 }]);
+    mocks.vectors.mockImplementation(({ postIds }: { postIds: number[] }) =>
+      Promise.resolve(postIds.map((postId) => ({ postId, vector: new Float32Array([1, 0, 0, 0]) })))
+    );
+    mocks.related.mockImplementation(({ postIds }: { postIds: number[] }) =>
+      Promise.resolve(
+        new Map(
+          postIds.map((postId) => [
+            postId,
+            Array.from({ length: 20 }, (_, rank) => ({
+              ...card(10_000 + postId * 100 + rank),
+              score: 0.95 - rank * 0.01,
+            })),
+          ])
+        )
+      )
+    );
+    mocks.maxSimilarity.mockImplementation(({ candidateIds }: { candidateIds: number[] }) =>
+      Promise.resolve(new Map(candidateIds.map((id) => [id, 0.1])))
+    );
+
+    const feed = await buildFeed({ ...FAVORITES_CONFIG, clusterCount: 1, maxFeedSize: 8 });
+
+    expect(feed).toHaveLength(8);
+    const compared = mocks.maxSimilarity.mock.calls[0][0].candidateIds as number[];
+    expect(compared).toHaveLength(16);
+    expect(mocks.postFindMany.mock.calls[0][0].where.id.in).toHaveLength(16);
+    // The cut keeps the best-ranked candidates: every member's nearest neighbor outranks any second one.
+    expect(compared.every((id) => id % 100 === 0)).toBe(true);
+    expect(feed.every((post) => post.id % 100 === 0)).toBe(true);
+  });
+
+  it("compares candidates with the newest dismissals only, and still excludes every dismissed post", async () => {
+    // Newest first, as the query orders them; post 5000 is the oldest dismissal.
+    const dismissed = Array.from({ length: 2001 }, (_, index) => ({ postId: 3000 + index }));
+    mocks.dismissalFindMany.mockResolvedValue(dismissed);
+    mocks.related.mockImplementation(relatedFrom({ 1: [[5000, 0.95], [101, 0.9]], 2: [] }));
+    mocks.maxSimilarity.mockImplementation(({ candidateIds }: { candidateIds: number[] }) =>
+      Promise.resolve(new Map(candidateIds.map((id) => [id, 0.1])))
+    );
+
+    const feed = await buildFeed(FAVORITES_CONFIG);
+
+    expect(mocks.dismissalFindMany.mock.calls[0][0].orderBy).toEqual({ dismissedAt: "desc" });
+    const references = mocks.maxSimilarity.mock.calls[0][0].referenceIds as number[];
+    expect(references).toHaveLength(2000);
+    expect(references[0]).toBe(3000);
+    expect(references).not.toContain(5000);
+    expect(feed.map((post) => post.id)).toEqual([101]);
   });
 
   it("reaches a favorite's own neighbors that the centroid scan misses", async () => {
@@ -1249,6 +1379,224 @@ describe("variety pass and exploration", () => {
     );
     const feed = await buildFeed({ ...TEST_CONFIG, exploreShare: 0.25 });
     expect(feed.filter((post) => post.explore).map((post) => post.id)).toEqual([302, 304]);
+  });
+
+  it("spreads exploration by actual distance, also between posts below the calibration baseline", () => {
+    // Far from the only member, so all three qualify. 2 is close to 1 (cosine
+    // 0.71) but under the 0.72 baseline, where calibration reads 0; 3 is orthogonal to 1.
+    const baseline = 0.72;
+    const prefixes = new Map([
+      [1, unit([1, 0, 0])],
+      [2, unit([0.71, Math.sqrt(1 - 0.71 * 0.71), 0])],
+      [3, unit([0, 1, 0])],
+      [4, unit([0.99, 0.1, 0])],
+    ]);
+    const members = new Float32Array(unit([0, 0, 1]));
+
+    const picked = selectExploration([1, 2, 4, 3], prefixes, members, 3, {
+      maxSimilarity: 0.35,
+      similarity: (cosine) => Math.max(0, (cosine - baseline) / (1 - baseline)),
+    });
+
+    // First in sample order, then the farthest from it, then the one farthest
+    // from both; the near-twin of the first pick comes last.
+    expect(picked.map((candidate) => candidate.id)).toEqual([1, 3, 2, 4]);
+    expect(picked.map((candidate) => candidate.score)).toEqual([1, 0.75, 0.5, 0.25]);
+  });
+
+  it("lets only taste posts that are shown block an exploration post", () => {
+    type Item = { id: number; explore?: true };
+    const tasteItems: Item[] = Array.from({ length: 16 }, (_, index) => ({ id: index + 1 }));
+    const exploreItems: Item[] = [
+      { id: 901, explore: true },
+      { id: 902, explore: true },
+      { id: 903, explore: true },
+    ];
+    // One page of eight: taste 1-6 and two exploration posts are shown.
+    // 901 shares a group with taste 16 (never shown), 902 with taste 3 (shown).
+    const groupIdsByPostId = new Map<number, number[]>([
+      [16, [77]],
+      [901, [77]],
+      [3, [78]],
+      [902, [78]],
+    ]);
+
+    const feed = interleaveExploration(tasteItems, exploreItems, {
+      pageSize: 8,
+      pageCount: 1,
+      explorePerPage: 2,
+      exploreShare: 0.25,
+      groupIdsByPostId,
+    });
+
+    expect(feed.filter((item) => item.explore).map((item) => item.id)).toEqual([901, 903]);
+    expect(feed.filter((item) => !item.explore).map((item) => item.id)).toEqual([1, 2, 3, 4, 5, 6]);
+  });
+
+  it("keeps a taste post that enters the page only because an exploration post was blocked", () => {
+    type Item = { id: number; explore?: true };
+    const tasteItems: Item[] = Array.from({ length: 12 }, (_, index) => ({ id: index + 1 }));
+    // 901 duplicates taste 7. If both exploration posts got in, taste 7 would
+    // fall off the single page and could not block 901; it must not be shown
+    // next to its duplicate either way.
+    const exploreItems: Item[] = [
+      { id: 901, explore: true },
+      { id: 902, explore: true },
+    ];
+    const dedupeKeyByPostId = new Map<number, string>([
+      [7, "same"],
+      [901, "same"],
+    ]);
+
+    const feed = interleaveExploration(tasteItems, exploreItems, {
+      pageSize: 8,
+      pageCount: 1,
+      explorePerPage: 2,
+      exploreShare: 0.25,
+      dedupeKeyByPostId,
+    });
+
+    const ids = feed.map((item) => item.id);
+    expect(feed).toHaveLength(8);
+    expect(ids.includes(7) && ids.includes(901)).toBe(false);
+    expect(new Set(ids).size).toBe(8);
+  });
+
+  it("never shows a taste post beside its duplicate when an admitted exploration post blocks later ones", () => {
+    type Item = { id: number; explore?: true };
+    const tasteItems: Item[] = Array.from({ length: 8 }, (_, index) => ({ id: index + 1 }));
+    // 901 shares a group with taste 7, which two pages of three taste posts
+    // each never reach, and one group each with 902 and 903. Letting 901 in
+    // because taste 7 is not shown blocks both others, leaves page two
+    // without exploration, and pulls taste 7 onto it.
+    const exploreItems: Item[] = [
+      { id: 901, explore: true },
+      { id: 902, explore: true },
+      { id: 903, explore: true },
+    ];
+    const groupIdsByPostId = new Map<number, number[]>([
+      [7, [1]],
+      [901, [1, 2, 3]],
+      [902, [2]],
+      [903, [3]],
+    ]);
+
+    const feed = interleaveExploration(tasteItems, exploreItems, {
+      pageSize: 4,
+      pageCount: 2,
+      explorePerPage: 1,
+      exploreShare: 0.25,
+      groupIdsByPostId,
+    });
+
+    const ids = feed.map((item) => item.id);
+    expect(ids.includes(7) && ids.includes(901)).toBe(false);
+    const groups = ids.flatMap((id) => groupIdsByPostId.get(id) ?? []);
+    expect(new Set(groups).size).toBe(groups.length);
+    // Both pages keep their exploration slot.
+    expect(feed).toHaveLength(8);
+    expect(feed.filter((item) => item.explore).map((item) => item.id)).toEqual([902, 903]);
+  });
+
+  it("shows every interest on every page when exploration takes part of each page", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    // Three equal one-favorite interests along three axes; exploration along the fourth.
+    mocks.favoriteFindMany.mockResolvedValue([favorite(1), favorite(2), favorite(3)]);
+    mocks.vectors.mockImplementation(({ postIds }: { postIds: number[] }) =>
+      Promise.resolve(
+        postIds.map((postId) => {
+          const vector = new Float32Array(4);
+          vector[postId - 1] = 1;
+          return { postId, vector };
+        })
+      )
+    );
+    useAxisNeighbors(8);
+    mocks.sampleUnseen.mockResolvedValue([901, 902]);
+    mocks.prefixes.mockImplementation(({ postIds }: { postIds: number[] }) =>
+      Promise.resolve(
+        new Map(
+          postIds
+            .filter((id) => id > 900)
+            .map((id) => [id, unit([0, 0, 0, id === 901 ? 1 : -1])] as const)
+        )
+      )
+    );
+
+    const feed = await buildFeed({
+      ...TEST_CONFIG,
+      clusterCount: 3,
+      exploreShare: 0.25,
+    });
+
+    // Pages of four: one exploration post and one post from each interest.
+    // Allocating taste in pages of four would give one interest two slots,
+    // and the second page would then miss an interest.
+    expect(feed).toHaveLength(8);
+    for (const page of [feed.slice(0, 4), feed.slice(4, 8)]) {
+      expect(page.filter((post) => post.explore)).toHaveLength(1);
+      const interests = page.filter((post) => !post.explore).map((post) => Math.floor(post.id / 100));
+      expect(interests.sort()).toEqual([1, 2, 3]);
+    }
+  });
+
+  it("keeps every interest on the pages after exploration runs out", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    mocks.favoriteFindMany.mockResolvedValue([favorite(1), favorite(2), favorite(3)]);
+    mocks.vectors.mockImplementation(({ postIds }: { postIds: number[] }) =>
+      Promise.resolve(
+        postIds.map((postId) => {
+          const vector = new Float32Array(4);
+          vector[postId - 1] = 1;
+          return { postId, vector };
+        })
+      )
+    );
+    useAxisNeighbors(8);
+    // One exploration post for three pages.
+    mocks.sampleUnseen.mockResolvedValue([901]);
+    mocks.prefixes.mockImplementation(({ postIds }: { postIds: number[] }) =>
+      Promise.resolve(
+        new Map(postIds.filter((id) => id > 900).map((id) => [id, unit([0, 0, 0, 1])] as const))
+      )
+    );
+
+    const feed = await buildFeed({
+      ...TEST_CONFIG,
+      clusterCount: 3,
+      exploreShare: 0.25,
+      pageCount: 3,
+      maxFeedSize: 12,
+    });
+
+    expect(feed).toHaveLength(12);
+    const pages = [feed.slice(0, 4), feed.slice(4, 8), feed.slice(8, 12)];
+    expect(pages.map((page) => page.filter((post) => post.explore).length)).toEqual([1, 0, 0]);
+    for (const page of pages) {
+      const interests = new Set(page.filter((post) => !post.explore).map((post) => Math.floor(post.id / 100)));
+      expect([...interests].sort()).toEqual([1, 2, 3]);
+    }
+  });
+
+  it("caps a cluster's candidates by sets, not by the pages of a few large ones", () => {
+    const ranked = Array.from({ length: 12 }, (_, index) => ({ id: index + 1 }));
+    // Posts 1-4 are pages of set 10, 5-7 of set 20; 8 is in sets 20 and 30; 9 in set 30.
+    const groups = new Map<number, number[]>([
+      ...[1, 2, 3, 4].map((id) => [id, [10]] as [number, number[]]),
+      ...[5, 6, 7].map((id) => [id, [20]] as [number, number[]]),
+      [8, [20, 30]],
+      [9, [30]],
+    ]);
+
+    // One page per set, then ungrouped posts: 9 survives because 8, the only
+    // other holder of set 30, was dropped for set 20 and never claimed it.
+    expect(capCandidates(ranked, 4, groups).map((item) => item.id)).toEqual([1, 5, 9, 10]);
+    // A plain prefix would have been four pages of one set.
+    expect(capCandidates(ranked, 4, new Map()).map((item) => item.id)).toEqual([1, 2, 3, 4]);
+    expect(capCandidates(ranked, 100, groups).map((item) => item.id)).toEqual([1, 5, 9, 10, 11, 12]);
+    expect(capCandidates(ranked, 0, groups)).toEqual([]);
   });
 
   it("adds exploration per page in proportion to the taste posts on it", () => {

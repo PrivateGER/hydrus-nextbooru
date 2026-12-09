@@ -1,9 +1,9 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { NextRequest } from 'next/server';
-import { TagCategory } from '@/generated/prisma/client';
+import { SourceType, TagCategory } from '@/generated/prisma/client';
 import { setupTestDatabase, teardownTestDatabase, getTestPrisma, cleanDatabase } from './setup';
 import { setTestPrisma } from '@/lib/db';
-import { createPostWithTags } from './factories';
+import { createGroup, createPostWithTags } from './factories';
 import { upsertCompleteEmbedding } from '@/lib/embeddings/store';
 import { getLatestTasteProfile, refreshTasteProfile } from '@/lib/taste-profile';
 import * as tasteRoute from '@/app/api/feed/taste/route';
@@ -338,6 +338,38 @@ describe('taste profile (Integration)', () => {
       expect(clusters[0].favoriteCount).toBe(400);
       expect(clusters[0].contrast?.seen).toMatchObject({ have: 40, enough: true });
     }, 300_000);
+
+    it('does not count the other pages of a favorited set as look-alikes that were passed over', async () => {
+      const prisma = getTestPrisma();
+      await enableEmbeddings();
+      const near = (jitter: number) => {
+        const vector = axis(0);
+        vector[3] = jitter;
+        return vector;
+      };
+      const favorites = await bulkPosts(10, () => ['maid']);
+      for (const [index, id] of favorites.entries()) await embed(id, near(index * 0.012));
+      await prisma.favorite.createMany({ data: favorites.map((postId) => ({ postId })) });
+      // The first favorite is one page of a 36-page set; every other page was seen in a grid.
+      const group = await createGroup(prisma, SourceType.PIXIV, 'favorited-set');
+      const pages = await bulkPosts(35, () => ['maid', 'set page']);
+      for (const [index, id] of pages.entries()) await embed(id, near(0.001 + index / 10_000));
+      await prisma.postGroup.createMany({
+        data: [favorites[0], ...pages].map((postId, position) => ({ postId, groupId: group.id, position })),
+      });
+      // 31 unrelated look-alikes, also seen.
+      const seenLookalikes = await bulkPosts(31, () => ['maid', 'passed over']);
+      for (const [index, id] of seenLookalikes.entries()) await embed(id, near(0.02 + index / 1000));
+      await prisma.postImpression.createMany({
+        data: [...pages, ...seenLookalikes].map((postId) => ({ postId, surface: 'GALLERY' as const })),
+      });
+
+      await refreshTasteProfile({ force: true });
+      const [theme] = (await getLatestTasteProfile())!.data.clusters;
+
+      expect(theme.contrast?.seen).toMatchObject({ have: 31, enough: true });
+      expect(theme.contrast?.less.map((tag) => tag.name)).toEqual(['passed over']);
+    }, 120_000);
 
     it('contrasts a theme\'s favorites with similar posts that were seen, ignoring unseen ones', async () => {
       const prisma = getTestPrisma();
