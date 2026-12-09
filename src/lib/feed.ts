@@ -71,8 +71,18 @@ export interface FeedConfig {
    * Set at runtime in the admin panel (see @/lib/feed-settings).
    */
   retrieval: FeedRetrieval;
-  /** Nearest neighbors kept per taste member in "favorites" retrieval (the store caps this at 20). */
+  /** Nearest eligible neighbors used per taste member in "favorites" retrieval. */
   neighborsPerMember: number;
+  /**
+   * Nearest neighbors fetched (and cached) per taste member. The lists are
+   * fetched without regard to favorites and dismissals so they survive those
+   * writes, which leaves the excess over {@link neighborsPerMember} as
+   * headroom for neighbors that turn out to be excluded: in a dense theme a
+   * favorite's nearest posts are largely other favorites and their set
+   * siblings (measured on prod: a third of the nearest 20 on average, all 20
+   * for some). The store caps this at 50.
+   */
+  neighborWindow: number;
   /** Exponent on a member's recency weight when scoring its neighbors: 0 ignores recency, 1 is linear. */
   memberWeightExponent: number;
   /**
@@ -169,6 +179,7 @@ export interface FeedConfig {
 export const FEED_CONFIG: FeedConfig = {
   retrieval: FEED_SETTING_DEFAULTS.retrieval,
   neighborsPerMember: 20,
+  neighborWindow: 50,
   memberWeightExponent: 0.5,
   neighborRankDecay: 0.85,
   convergenceDecay: 0.5,
@@ -260,6 +271,20 @@ const MEMBER_NEIGHBOR_BATCH = 64;
  * event loop for an order that only matters near the top.
  */
 const DIVERSITY_POOL_FACTOR = 3;
+/**
+ * A cluster's ranked candidates are cut to this many times the feed length
+ * before any per-candidate statement (dismissal radius, post rows, groups,
+ * views). One cluster can fill at most the whole feed; the factor leaves
+ * room for candidates later removed as group siblings, perceptual
+ * duplicates or dismissal look-alikes.
+ */
+const CLUSTER_CANDIDATE_FACTOR = 2;
+/**
+ * Newest dismissals whose look-alikes are removed from the feed. Every
+ * dismissed post stays excluded itself; this bounds the candidates x
+ * dismissals similarity work, as the taste profile's own cap does.
+ */
+const MAX_DISMISSAL_REFERENCES = 2000;
 
 /** Deterministic 32-bit PRNG retained for taste-model reproducibility helpers. */
 export function mulberry32(seed: number): () => number {
@@ -991,7 +1016,10 @@ async function retrieveFromMembers(
   excluded: ReadonlySet<number>,
   config: FeedConfig
 ): Promise<{ baseline: number; candidatesByCluster: CandidatesByCluster }> {
-  const limit = Math.max(1, Math.floor(config.neighborsPerMember));
+  const perMember = Math.max(1, Math.floor(config.neighborsPerMember));
+  const limit = Math.max(perMember, Math.floor(config.neighborWindow));
+  const candidateCap =
+    Math.max(1, Math.floor(config.maxFeedSize)) * CLUSTER_CANDIDATE_FACTOR;
   const neighborKey = `${cacheKey}|${limit}`;
   let cache = globalForTaste.__feedNeighbors;
   if (!cache || cache.key !== neighborKey) {
@@ -1024,12 +1052,13 @@ async function retrieveFromMembers(
           .filter(
             (neighbor) =>
               neighbor.score >= config.memberGate && !excluded.has(neighbor.id)
-          ),
+          )
+          .slice(0, perMember),
       })
     );
     candidatesByCluster.set(
       cluster.index,
-      rankMemberNeighbors(neighborhoods, config)
+      rankMemberNeighbors(neighborhoods, config).slice(0, candidateCap)
     );
   }
   return { baseline, candidatesByCluster };
@@ -1231,7 +1260,10 @@ async function buildFeedUnsafe(
         post: { select: { hash: true } },
       },
     }),
-    prisma.feedDismissal.findMany({ select: { postId: true } }),
+    prisma.feedDismissal.findMany({
+      orderBy: { dismissedAt: "desc" },
+      select: { postId: true },
+    }),
     prisma.postView.findMany({
       // viewCount 0: only ever paged onto (see @/lib/views), never chosen.
       where: { viewCount: { gt: 0 }, post: { favorite: { is: null }, feedDismissal: { is: null } } },
@@ -1412,7 +1444,7 @@ async function buildFeedUnsafe(
       if (allCandidateIds.length > 0) {
         const similarities = await getMaxSimilarityToReferences({
           candidateIds: allCandidateIds,
-          referenceIds: dismissedIds,
+          referenceIds: dismissedIds.slice(0, MAX_DISMISSAL_REFERENCES),
           config: embeddingConfig,
         });
         for (const [cluster, candidates] of candidatesByCluster) {

@@ -929,7 +929,102 @@ describe("favorites retrieval", () => {
     // Only the dismissal-radius check runs; there is no centroid member gate.
     expect(mocks.maxSimilarity).toHaveBeenCalledTimes(1);
     expect(mocks.maxSimilarity.mock.calls[0][0].referenceIds).toEqual([9]);
-    expect(mocks.related.mock.calls[0][0].limit).toBe(FAVORITES_CONFIG.neighborsPerMember);
+    expect(mocks.related.mock.calls[0][0].limit).toBe(FAVORITES_CONFIG.neighborWindow);
+  });
+
+  it("reaches past a member's excluded nearest neighbors and uses only its nearest eligible ones", async () => {
+    // Member 1's three nearest are another favorite, a dismissed post and a
+    // favorite's group sibling; the window still holds eligible posts behind them.
+    mocks.favoriteFindMany.mockResolvedValue([favorite(1), favorite(2)]);
+    mocks.dismissalFindMany.mockResolvedValue([{ postId: 9 }]);
+    mocks.postGroupFindMany.mockImplementation((args: { where?: { group?: unknown } }) =>
+      Promise.resolve(args.where?.group ? [{ postId: 50 }] : [])
+    );
+    mocks.maxSimilarity.mockImplementation(({ candidateIds }: { candidateIds: number[] }) =>
+      Promise.resolve(new Map(candidateIds.map((id) => [id, 0.1])))
+    );
+    mocks.related.mockImplementation(
+      relatedFrom({
+        1: [[2, 0.99], [9, 0.98], [50, 0.97], [101, 0.9], [102, 0.89], [103, 0.88], [104, 0.87]],
+        2: [],
+      })
+    );
+
+    const feed = await buildFeed({
+      ...FAVORITES_CONFIG,
+      clusterCount: 1,
+      neighborsPerMember: 3,
+      neighborWindow: 7,
+    });
+
+    // Three eligible neighbors, counted after exclusions; 104 is the fourth.
+    expect(feed.map((post) => post.id)).toEqual([101, 102, 103]);
+    expect(mocks.related.mock.calls[0][0].limit).toBe(7);
+    // Rank decay starts at the first ELIGIBLE neighbor, not at the window's head.
+    expect(feed[1].score / feed[0].score).toBeCloseTo(
+      (0.89 * FAVORITES_CONFIG.neighborRankDecay) / 0.9
+    );
+  });
+
+  it("never fetches fewer neighbors than it uses", async () => {
+    mocks.related.mockImplementation(relatedFrom({ 1: [[101, 0.9]], 2: [[201, 0.9]] }));
+    await buildFeed({ ...FAVORITES_CONFIG, neighborsPerMember: 12, neighborWindow: 4 });
+    expect(mocks.related.mock.calls[0][0].limit).toBe(12);
+  });
+
+  it("cuts each cluster's candidates before the per-candidate statements", async () => {
+    // 60 members with 20 distinct neighbors each: 1,200 candidates in one cluster.
+    const members = Array.from({ length: 60 }, (_, index) => index + 1);
+    mocks.favoriteFindMany.mockResolvedValue(members.map(favorite));
+    mocks.dismissalFindMany.mockResolvedValue([{ postId: 9999 }]);
+    mocks.vectors.mockImplementation(({ postIds }: { postIds: number[] }) =>
+      Promise.resolve(postIds.map((postId) => ({ postId, vector: new Float32Array([1, 0, 0, 0]) })))
+    );
+    mocks.related.mockImplementation(({ postIds }: { postIds: number[] }) =>
+      Promise.resolve(
+        new Map(
+          postIds.map((postId) => [
+            postId,
+            Array.from({ length: 20 }, (_, rank) => ({
+              ...card(10_000 + postId * 100 + rank),
+              score: 0.95 - rank * 0.01,
+            })),
+          ])
+        )
+      )
+    );
+    mocks.maxSimilarity.mockImplementation(({ candidateIds }: { candidateIds: number[] }) =>
+      Promise.resolve(new Map(candidateIds.map((id) => [id, 0.1])))
+    );
+
+    const feed = await buildFeed({ ...FAVORITES_CONFIG, clusterCount: 1, maxFeedSize: 8 });
+
+    expect(feed).toHaveLength(8);
+    const compared = mocks.maxSimilarity.mock.calls[0][0].candidateIds as number[];
+    expect(compared).toHaveLength(16);
+    expect(mocks.postFindMany.mock.calls[0][0].where.id.in).toHaveLength(16);
+    // The cut keeps the best-ranked candidates: every member's nearest neighbor outranks any second one.
+    expect(compared.every((id) => id % 100 === 0)).toBe(true);
+    expect(feed.every((post) => post.id % 100 === 0)).toBe(true);
+  });
+
+  it("compares candidates with the newest dismissals only, and still excludes every dismissed post", async () => {
+    // Newest first, as the query orders them; post 5000 is the oldest dismissal.
+    const dismissed = Array.from({ length: 2001 }, (_, index) => ({ postId: 3000 + index }));
+    mocks.dismissalFindMany.mockResolvedValue(dismissed);
+    mocks.related.mockImplementation(relatedFrom({ 1: [[5000, 0.95], [101, 0.9]], 2: [] }));
+    mocks.maxSimilarity.mockImplementation(({ candidateIds }: { candidateIds: number[] }) =>
+      Promise.resolve(new Map(candidateIds.map((id) => [id, 0.1])))
+    );
+
+    const feed = await buildFeed(FAVORITES_CONFIG);
+
+    expect(mocks.dismissalFindMany.mock.calls[0][0].orderBy).toEqual({ dismissedAt: "desc" });
+    const references = mocks.maxSimilarity.mock.calls[0][0].referenceIds as number[];
+    expect(references).toHaveLength(2000);
+    expect(references[0]).toBe(3000);
+    expect(references).not.toContain(5000);
+    expect(feed.map((post) => post.id)).toEqual([101]);
   });
 
   it("reaches a favorite's own neighbors that the centroid scan misses", async () => {

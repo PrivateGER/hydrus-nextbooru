@@ -1,3 +1,4 @@
+import pLimit from "p-limit";
 import { Prisma } from "@/generated/prisma/client";
 import { prisma } from "@/lib/db";
 import { EMBEDDING_SUPPORTED_IMAGE_MIMES } from "@/lib/embeddings/mimes";
@@ -84,6 +85,10 @@ const EMBEDDING_PREFIX_POST_CHUNK_SIZE = 2000;
 /** Most posts one exploration sample may return. */
 const UNSEEN_SAMPLE_MAX = 2000;
 const MAX_SIMILARITY_CANDIDATE_CHUNK_SIZE = 1000;
+/** Reference chunks compared at once per candidate chunk in getMaxSimilarityToReferences. */
+const MAX_SIMILARITY_CONCURRENCY = 4;
+/** Most neighbors one seed may ask for in findRelatedPostsByEmbeddingForPosts. */
+const MAX_RELATED_NEIGHBORS_PER_SEED = 50;
 /**
  * Clamp an optional similarity floor to [-1, 1]; null disables it.
  *
@@ -721,7 +726,8 @@ export async function findSeenNonFavoritesNear(options: {
 /**
  * Compute each candidate's maximum raw cosine similarity to the supplied
  * reference posts. Candidates without a COMPLETE computable pair are absent.
- * Each statement compares at most 1,000 candidates with 200 references.
+ * Each statement compares at most 1,000 candidates with 200 references, and
+ * at most {@link MAX_SIMILARITY_CONCURRENCY} statements run at once.
  */
 export async function getMaxSimilarityToReferences(options: {
   candidateIds: number[];
@@ -755,10 +761,11 @@ export async function getMaxSimilarityToReferences(options: {
     referenceChunks.push(options.referenceIds.slice(index, index + 200));
   }
 
+  const limitConcurrency = pLimit(MAX_SIMILARITY_CONCURRENCY);
   for (const candidateIds of candidateChunks) {
     const chunkRows = await Promise.all(
       referenceChunks.map((referenceIds) =>
-        prisma.$queryRaw<{ postId: number; similarity: number }[]>`
+        limitConcurrency(() => prisma.$queryRaw<{ postId: number; similarity: number }[]>`
           SELECT
             candidate.id AS "postId",
             max(
@@ -786,7 +793,7 @@ export async function getMaxSimilarityToReferences(options: {
            AND candidate_embedding.status = 'COMPLETE'::"EmbeddingStatus"
            AND candidate_embedding.embedding IS NOT NULL
           GROUP BY candidate.id
-        `
+        `)
       )
     );
     for (const rows of chunkRows) {
@@ -876,7 +883,7 @@ export async function findRelatedPostsByEmbeddingForPosts(options: {
 }): Promise<Map<number, EmbeddedRelatedPost[]>> {
   const { config } = options;
   const requestedLimit = Number.isFinite(options.limit) ? Math.floor(options.limit) : 10;
-  const limit = Math.min(Math.max(1, requestedLimit), 20);
+  const limit = Math.min(Math.max(1, requestedLimit), MAX_RELATED_NEIGHBORS_PER_SEED);
 
   if (!isSupportedEmbeddingDimensions(config.dimensions)) {
     throw new Error("Unsupported embedding dimensions for vector search");
