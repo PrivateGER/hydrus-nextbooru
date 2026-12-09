@@ -1706,9 +1706,9 @@ export async function recalculateTagCounts(): Promise<{
   `;
 
   // Refresh each post's tag-IDF vector length. Must run after the idfWeight
-  // updates above; a post with no tags gets norm 0 (it can never be a
-  // tag-similarity candidate, and the cosine treats norm 0 as "stale: score
-  // 0" rather than dividing by zero). SUM(... ORDER BY t.id) pins the float
+  // updates above; a post with no weighted tags gets norm 0, and the
+  // recommendation functions skip such a post as source and as candidate.
+  // SUM(... ORDER BY t.id) pins the float
   // addition order so the recomputed value is bitwise-stable across syncs.
   const tagIdfNormUpdates = await prisma.$executeRaw`
     UPDATE "Post" p SET "tagIdfNorm" = COALESCE(
