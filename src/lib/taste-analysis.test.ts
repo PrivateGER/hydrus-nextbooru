@@ -12,6 +12,7 @@ import {
   higherShare,
   isNumericTagName,
   isProvenanceTag,
+  isTagSimilarityNoise,
   liftTags,
   packCentroids,
   summarizeClusters,
@@ -207,6 +208,42 @@ describe("isProvenanceTag", () => {
     }
     for (const name of ["tweet hashtag:latex", "species:fox", "gimp mask", "nurse hood:no", "6+ females"]) {
       expect(isProvenanceTag(name), name).toBe(false);
+    }
+  });
+});
+
+describe("isTagSimilarityNoise", () => {
+  it("drops provenance from tag similarity but keeps creator ids and content", () => {
+    for (const name of [
+      "hydl-import-time:2025-11-20 00:14:50.124485",
+      "hydl-src-site:deviantart",
+      "site:twitter",
+      "tweet id:1234",
+      "furaffinity id:99",
+      "pixiv work:123",
+      "pixiv-illust-id:55",
+      "title:some title",
+      "page:3",
+      "filename:img.png",
+      "url:https://example.com/a",
+    ]) {
+      expect(isTagSimilarityNoise(name), name).toBe(true);
+    }
+    for (const name of [
+      // Who made it.
+      "pixiv id:4455",
+      "pixiv profile:someone",
+      "pixiv-member-name:foo",
+      "twitter-user-id:77",
+      "reddit user:someone",
+      // What it shows.
+      "species:fox",
+      "tweet hashtag:latex",
+      "blue hair",
+      "pixiv",
+      "my pixiv id:1 lookalike",
+    ]) {
+      expect(isTagSimilarityNoise(name), name).toBe(false);
     }
   });
 });

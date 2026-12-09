@@ -1,3 +1,4 @@
+import { isTagSimilarityNoise } from '@/lib/taste-analysis';
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import { setupTestDatabase, teardownTestDatabase, getTestPrisma, cleanDatabase } from '../setup';
 import { setTestPrisma } from '@/lib/db';
@@ -666,6 +667,57 @@ describe('syncFromHydrus (Integration)', () => {
         idfWeightUpdates: 0,
         tagIdfNormUpdates: 0,
       });
+    });
+
+    it('gives weight 0 to exactly the tags isTagSimilarityNoise names, and leaves them out of the norm', { timeout: 30000 }, async () => {
+      const prisma = getTestPrisma();
+      const names = [
+        'hydl-import-time:2025-11-20 00:14:50.124485',
+        'site:twitter',
+        'tweet id:1234',
+        'pixiv work:123',
+        'pixiv-illust-id:55',
+        'title:Some Title (with: punctuation)',
+        'page:3',
+        'filename:img.png',
+        'url:https://example.com/a',
+        'pixiv id:4455',
+        'pixiv profile:someone',
+        'pixiv-member-name:foo',
+        'twitter-user-id:77',
+        'reddit user:someone',
+        'species:fox',
+        'tweet hashtag:latex',
+        'blue hair',
+        'Title:capitalized is not the namespace',
+      ];
+      addFilesToState(hydrusState, [
+        createMockFileWithTags(names, { file_id: 1, hash: 'a'.repeat(64) }),
+        createMockFileWithTags(['blue hair'], { file_id: 2, hash: 'b'.repeat(64) }),
+        createMockFileWithTags(['unrelated'], { file_id: 3, hash: 'c'.repeat(64) }),
+      ]);
+      await syncFromHydrus();
+
+      const tags = await prisma.tag.findMany({ where: { category: 'GENERAL' } });
+      const stored = new Map(tags.map((tag) => [tag.name, tag.idfWeight]));
+      for (const name of names) {
+        expect(stored.has(name), name).toBe(true);
+        expect(stored.get(name) === 0, name).toBe(isTagSimilarityNoise(name));
+      }
+      // An ARTIST tag is stored without its namespace and is never matched.
+      await prisma.tag.create({ data: { name: 'title:an artist called this', category: 'ARTIST', postCount: 1 } });
+      const post = await prisma.post.findUnique({ where: { hash: 'a'.repeat(64) } });
+      const artist = await prisma.tag.findFirstOrThrow({ where: { category: 'ARTIST' } });
+      await prisma.postTag.create({ data: { postId: post!.id, tagId: artist.id } });
+      await recalculateTagCounts();
+      expect((await prisma.tag.findUniqueOrThrow({ where: { id: artist.id } })).idfWeight).toBeGreaterThan(0);
+
+      const weighted = await prisma.tag.findMany({
+        where: { posts: { some: { postId: post!.id } }, idfWeight: { gt: 0 } },
+      });
+      const expectedNorm = Math.sqrt(weighted.reduce((sum, tag) => sum + tag.idfWeight ** 2, 0));
+      expect(weighted.length).toBe(names.filter((name) => !isTagSimilarityNoise(name)).length + 1);
+      expect((await prisma.post.findUniqueOrThrow({ where: { id: post!.id } })).tagIdfNorm).toBeCloseTo(expectedNorm, 6);
     });
 
     it('resets stale idfWeight for postless tags even when the library is empty', { timeout: 30000 }, async () => {

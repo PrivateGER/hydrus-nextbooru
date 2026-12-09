@@ -7,6 +7,7 @@ import { extractTitleGroups } from "./title-grouper";
 import { TagCategory, SourceType, Prisma, ThumbnailStatus } from "@/generated/prisma/client";
 import { invalidateAllCaches } from "@/lib/cache";
 import { warmFeedCache } from "@/lib/feed";
+import { TAG_SIMILARITY_NOISE_PATTERNS } from "@/lib/taste-analysis";
 import { updateHomeStatsCache } from "@/lib/stats";
 import {
   bumpTagStatsGeneration,
@@ -1676,13 +1677,25 @@ export async function recalculateTagCounts(): Promise<{
   `;
 
   // Then compute IDF weights based on updated counts
+  // Provenance tags that say nothing about content or creator get weight 0,
+  // which keeps them out of both the scoring tags and tagIdfNorm (see
+  // isTagSimilarityNoise). Unmapped namespaces are stored as GENERAL tags
+  // under their full name.
   let idfWeightUpdates = 0;
   const totalPosts = await prisma.post.count();
   if (totalPosts > 0) {
+    const weight = Prisma.sql`
+      CASE
+        WHEN category = 'GENERAL'::"TagCategory"
+          AND name ~ ${TAG_SIMILARITY_NOISE_PATTERNS.provenance}
+          AND name !~ ${TAG_SIMILARITY_NOISE_PATTERNS.creator}
+          THEN 0
+        ELSE GREATEST(0, LN(${totalPosts}::FLOAT / GREATEST(1, "postCount")))
+      END`;
     idfWeightUpdates += await prisma.$executeRaw`
-      UPDATE "Tag" SET "idfWeight" = GREATEST(0, LN(${totalPosts}::FLOAT / GREATEST(1, "postCount")))
+      UPDATE "Tag" SET "idfWeight" = ${weight}
       WHERE "postCount" > 0
-        AND "idfWeight" IS DISTINCT FROM GREATEST(0, LN(${totalPosts}::FLOAT / GREATEST(1, "postCount")))
+        AND "idfWeight" IS DISTINCT FROM ${weight}
     `;
   }
   // Reset idfWeight for postless tags even when the library is empty:

@@ -86,6 +86,8 @@ describe('Recommendations Module (Integration)', () => {
       const post2 = await createPostWithTags(prisma, ['tag-a']); // 1 shared tag
       const post3 = await createPostWithTags(prisma, ['tag-a', 'tag-b']); // 2 shared tags
 
+      // A tag on every post has no IDF weight; the library needs a post without it.
+      await createPostWithTags(prisma, ['unrelated-filler']);
       // Recalculate tag counts and IDF weights
       await recalculateTagStats();
 
@@ -118,6 +120,8 @@ describe('Recommendations Module (Integration)', () => {
       // Create a third post NOT in the group but with the same tag
       const post3 = await createPostWithTags(prisma, ['shared-tag']);
 
+      // A tag on every post has no IDF weight; the library needs a post without it.
+      await createPostWithTags(prisma, ['unrelated-filler']);
       // Recalculate tag counts and IDF weights
       await recalculateTagStats();
 
@@ -138,6 +142,8 @@ describe('Recommendations Module (Integration)', () => {
         await createPostWithTags(prisma, ['shared-tag', `unique-${i}`]);
       }
 
+      // A tag on every post has no IDF weight; the library needs a post without it.
+      await createPostWithTags(prisma, ['unrelated-filler']);
       // Recalculate tag counts and IDF weights
       await recalculateTagStats();
 
@@ -176,6 +182,76 @@ describe('Recommendations Module (Integration)', () => {
       expect(bothIndex).toBe(0); // Best match should be first
       expect(rareIndex).toBeGreaterThan(0); // Rare tag match should be after both-tag match
       expect(rareIndex).toBeLessThan(5); // But should be in top 5 (above common-only posts)
+    });
+
+    it('returns nothing, and caches nothing, for a post whose tag statistics are not calculated yet', async () => {
+      const prisma = getTestPrisma();
+      const source = await createPostWithTags(prisma, ['shared-tag', 'other-shared']);
+      await createPostWithTags(prisma, ['shared-tag', 'other-shared']);
+      await createPostWithTags(prisma, ['shared-tag']);
+      await createPostWithTags(prisma, ['filler']);
+      await recalculateTagStats();
+      // As a sync leaves a post it has just imported, until it recalculates at its end.
+      await prisma.post.update({ where: { id: source.id }, data: { tagIdfNorm: 0 } });
+
+      expect(await computeRecommendationsForPost(source.id, 10)).toEqual([]);
+      expect(await getOrComputeRecommendations(source.id, 10)).toEqual([]);
+      expect((await getTagNeighborhoodsForSeeds([source.id], 10)).get(source.id)).toEqual([]);
+      expect(await prisma.postRecommendation.count()).toBe(0);
+    });
+
+    it('skips candidates without tag statistics and keeps the rest in single and batch paths', async () => {
+      const prisma = getTestPrisma();
+      const source = await createPostWithTags(prisma, ['shared-tag', 'other-shared']);
+      const ready = await createPostWithTags(prisma, ['shared-tag']);
+      const fresh = await createPostWithTags(prisma, ['shared-tag', 'other-shared']);
+      await createPostWithTags(prisma, ['filler']);
+      await createPostWithTags(prisma, ['filler-2']);
+      await recalculateTagStats();
+      await prisma.post.update({ where: { id: fresh.id }, data: { tagIdfNorm: 0 } });
+
+      const single = await computeRecommendationsForPost(source.id, 10);
+      expect(single.map((rec) => rec.recommendedId)).toEqual([ready.id]);
+      expect(single[0].score).toBeGreaterThan(0);
+      const batch = (await getTagNeighborhoodsForSeeds([source.id], 10)).get(source.id);
+      expect(batch?.map((post) => post.id)).toEqual([ready.id]);
+    });
+
+    it('ignores shared provenance tags but not a shared creator id', async () => {
+      const prisma = getTestPrisma();
+      for (let i = 0; i < 10; i++) await createPostWithTags(prisma, ['anime_girl', `bg-${i}`]);
+      for (let i = 0; i < 10; i++) await createPostWithTags(prisma, [`other-${i}`]);
+      const source = await createPostWithTags(prisma, [
+        'anime_girl',
+        'hydl-import-time:2026-07-01',
+        'site:twitter',
+        'page:1',
+        'pixiv id:4455',
+        'tweet id:11111',
+        'filename:src.png',
+      ]);
+      const contentMatch = await createPostWithTags(prisma, ['anime_girl']);
+      // Same import batch, site and page number; nothing else in common.
+      const batchMate = await createPostWithTags(prisma, ['hydl-import-time:2026-07-01', 'site:twitter', 'page:1', 'scenery']);
+      const sameCreator = await createPostWithTags(prisma, ['pixiv id:4455', 'scenery']);
+      await recalculateTagStats();
+
+      for (const ids of [
+        (await computeRecommendationsForPost(source.id, 20)).map((rec) => rec.recommendedId),
+        ((await getTagNeighborhoodsForSeeds([source.id], 20)).get(source.id) ?? []).map((post) => post.id),
+      ]) {
+        expect(ids).not.toContain(batchMate.id);
+        expect(ids).toContain(contentMatch.id);
+        expect(ids).toContain(sameCreator.id);
+        // The rare creator id outweighs a tag on a dozen posts.
+        expect(ids.indexOf(sameCreator.id)).toBeLessThan(ids.indexOf(contentMatch.id));
+      }
+
+      // Singleton and batch provenance tags do not lengthen the source's tag vector.
+      const tags = await prisma.tag.findMany({ where: { name: { in: ['anime_girl', 'pixiv id:4455'] } } });
+      const expectedNorm = Math.sqrt(tags.reduce((sum, tag) => sum + tag.idfWeight ** 2, 0));
+      const stored = await prisma.post.findUniqueOrThrow({ where: { id: source.id }, select: { tagIdfNorm: true } });
+      expect(stored.tagIdfNorm).toBeCloseTo(expectedNorm, 6);
     });
 
     it('should retrieve by top-16 tags then rerank by the top-64 retained tags in single and batch paths', async () => {
@@ -257,6 +333,8 @@ describe('Recommendations Module (Integration)', () => {
       // Create another post with shared tag so recommendations have something to find
       await createPostWithTags(prisma, ['shared-tag']);
 
+      // A tag on every post has no IDF weight; the library needs a post without it.
+      await createPostWithTags(prisma, ['unrelated-filler']);
       await recalculateTagStats();
 
       // First call - computes and caches
@@ -307,6 +385,8 @@ describe('Recommendations Module (Integration)', () => {
         await createPostWithTags(prisma, ['shared-tag', `candidate-${i}`]);
       }
 
+      // A tag on every post has no IDF weight; the library needs a post without it.
+      await createPostWithTags(prisma, ['unrelated-filler']);
       await recalculateTagStats();
 
       const first = await getOrComputeRecommendations(source.id, 3);
@@ -338,6 +418,8 @@ describe('Recommendations Module (Integration)', () => {
         await createPostWithTags(prisma, ['shared-tag', `candidate-${i}`]);
       }
 
+      // A tag on every post has no IDF weight; the library needs a post without it.
+      await createPostWithTags(prisma, ['unrelated-filler']);
       await recalculateTagStats();
 
       const results = await Promise.all([
@@ -455,6 +537,8 @@ describe('Recommendations Module (Integration)', () => {
       const post1 = await createPostWithTags(prisma, ['shared-tag']);
       const post2 = await createPostWithTags(prisma, ['shared-tag']);
 
+      // A tag on every post has no IDF weight; the library needs a post without it.
+      await createPostWithTags(prisma, ['unrelated-filler']);
       await recalculateTagStats();
 
       const recommendations = await getOrComputeRecommendationsByHash(post1.hash, 10);
@@ -477,6 +561,8 @@ describe('Recommendations Module (Integration)', () => {
       const post1 = await createPostWithTags(prisma, ['shared-tag']);
       const post2 = await createPostWithTags(prisma, ['shared-tag']);
 
+      // A tag on every post has no IDF weight; the library needs a post without it.
+      await createPostWithTags(prisma, ['unrelated-filler']);
       await recalculateTagStats();
 
       // Generate recommendations in both directions
@@ -516,6 +602,8 @@ describe('Recommendations Module (Integration)', () => {
       const post2 = await createPostWithTags(prisma, ['shared-tag']);
       const post3 = await createPostWithTags(prisma, ['shared-tag']);
 
+      // A tag on every post has no IDF weight; the library needs a post without it.
+      await createPostWithTags(prisma, ['unrelated-filler']);
       await recalculateTagStats();
       await getOrComputeRecommendations(post1.id, 10);
       await getOrComputeRecommendations(post2.id, 10);
@@ -543,6 +631,8 @@ describe('Recommendations Module (Integration)', () => {
       const post1 = await createPostWithTags(prisma, ['shared-tag']);
       await createPostWithTags(prisma, ['shared-tag']);
 
+      // A tag on every post has no IDF weight; the library needs a post without it.
+      await createPostWithTags(prisma, ['unrelated-filler']);
       await recalculateTagStats();
       await getOrComputeRecommendations(post1.id, 10);
 
@@ -560,6 +650,8 @@ describe('Recommendations Module (Integration)', () => {
       const post2 = await createPostWithTags(prisma, ['shared-tag', 'unique-b']);
       const post3 = await createPostWithTags(prisma, ['shared-tag', 'unique-c']);
 
+      // A tag on every post has no IDF weight; the library needs a post without it.
+      await createPostWithTags(prisma, ['unrelated-filler']);
       await recalculateTagStats();
 
       // Trigger JIT for all posts
