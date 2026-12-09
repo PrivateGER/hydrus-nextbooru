@@ -12,6 +12,8 @@ import * as viewRoute from '@/app/api/posts/[hash]/view/route';
 import { buildFeed, FEED_CONFIG, invalidateFeedCache, clearFeedCache, settleFeedRebuild, feedRebuildInFlight, warmFeedCache } from '@/lib/feed';
 import { startQueryCapture, stopQueryCapture, countableStatements } from '@/test/guards/query-capture';
 import { upsertCompleteEmbedding } from '@/lib/embeddings/store';
+import { recordPostView } from '@/lib/views';
+import { PAGED_INTEREST_MS, recordDwell } from '@/lib/engagement';
 
 const TASTE_TAGS = ['1girl', 'blue hair', 'school uniform'];
 
@@ -581,6 +583,33 @@ describe('GET /api/feed (Integration)', () => {
     expect(survivingSiblings).toHaveLength(1); // one group representative only
     expect(hashes).toContain(control.hash); // ungrouped taste-sharing post kept
     expect(hashes).not.toContain(a.hash); // never the favorite itself
+  });
+
+  it('penalizes an opened candidate but not one only paged onto', async () => {
+    const prisma = getTestPrisma();
+    const { seed, similar } = await createTasteCluster(TASTE_TAGS, 3);
+    await createPostWithTags(prisma, ['unrelated']);
+    await recalculateTagStats();
+    await recalculatePostTagNorms();
+    await favorite(seed.hash);
+    const [opened, paged, untouched] = similar;
+    await recordPostView(opened.id, 'open');
+    // Paging onto a post twice still chooses nothing.
+    await recordPostView(paged.id, 'paged');
+    await recordPostView(paged.id, 'paged');
+
+    const feed = await buildFeed({ ...FEED_CONFIG, freshnessBoost: 0 });
+    const score = (id: number) => feed.find((post) => post.id === id)!.score;
+
+    expect(score(paged.id)).toBeCloseTo(score(untouched.id), 10);
+    expect(score(opened.id) / score(untouched.id)).toBeCloseTo(FEED_CONFIG.viewedCandidatePenaltyFloor, 2);
+
+    // A long look at a paged post counts as choosing it (see recordDwell).
+    await recordDwell(paged.id, { ms: PAGED_INTEREST_MS, videoMs: 0, paged: true });
+    const afterDwell = await buildFeed({ ...FEED_CONFIG, freshnessBoost: 0 });
+    const paged2 = afterDwell.find((post) => post.id === paged.id)!.score;
+    const untouched2 = afterDwell.find((post) => post.id === untouched.id)!.score;
+    expect(paged2 / untouched2).toBeCloseTo(FEED_CONFIG.viewedCandidatePenaltyFloor, 2);
   });
 
   describe('feed cache regression behavior', () => {

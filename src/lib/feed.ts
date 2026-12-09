@@ -1117,7 +1117,8 @@ async function rankFallback(
     }),
     config.viewedCandidatePenaltyFloor < 1
       ? prisma.postView.findMany({
-          where: { postId: { in: ids } },
+          // Paged-only rows (viewCount 0) were never opened; see @/lib/views.
+          where: { postId: { in: ids }, viewCount: { gt: 0 } },
           select: { postId: true, lastViewedAt: true },
         })
       : Promise.resolve([]),
@@ -1173,6 +1174,9 @@ async function buildFeedUnsafe(
   useStoredSettings: boolean
 ): Promise<FeedBuildResult> {
   const now = new Date();
+  // One bucket for the whole build: the model seed and the exploration sample
+  // must agree even when the build runs across a bucket boundary.
+  const seedBucket = currentSeedBucket();
   const [favorites, dismissedRows, views, storedSettings] = await Promise.all([
     prisma.favorite.findMany({
       orderBy: { favoritedAt: "desc" },
@@ -1310,7 +1314,7 @@ async function buildFeedUnsafe(
         minClusterSize: config.minClusterSize,
         maxIterations: config.clusterIterations,
       },
-      currentSeedBucket(),
+      seedBucket,
       warmStart
     );
     const currentMemberIds = new Set(members.map((member) => member.postId));
@@ -1356,7 +1360,7 @@ async function buildFeedUnsafe(
           embeddingConfig,
           excluded,
           config,
-          currentSeedBucket()
+          seedBucket
         )
       );
     }
@@ -1409,7 +1413,8 @@ async function buildFeedUnsafe(
       }),
       config.viewedCandidatePenaltyFloor < 1
         ? prisma.postView.findMany({
-            where: { postId: { in: survivingIds } },
+            // Paged-only rows (viewCount 0) were never opened; see @/lib/views.
+            where: { postId: { in: survivingIds }, viewCount: { gt: 0 } },
             select: { postId: true, lastViewedAt: true },
           })
         : Promise.resolve([]),
