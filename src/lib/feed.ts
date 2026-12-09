@@ -631,16 +631,22 @@ export function interleaveExploration<T extends { id: number; explore?: true }>(
   // Only the taste posts that end up in the result may block an exploration
   // post, and how many that is depends on how much exploration gets in.
   // Start from the most taste the pages could hold and shrink the claiming
-  // prefix to what was used: fewer claims only ever admit more exploration,
-  // so the used count falls monotonically and the result never holds a taste
-  // post that did not claim.
+  // prefix to what was used, as long as that keeps every used taste post
+  // inside the prefix. Usually it does: fewer claims admit more exploration.
+  // But an exploration post that a dropped claim lets in can itself block
+  // later exploration posts, so a pass may use MORE taste than it claimed,
+  // and its result could then hold an unclaimed taste post next to its
+  // duplicate. The previous pass, whose taste posts all claimed, is kept.
   let tasteClaimed =
     pageLimit === Infinity ? taste.length : Math.min(taste.length, pageLimit * pageSize);
-  for (;;) {
-    const { result, tasteUsed } = layOut(tasteClaimed);
-    if (tasteUsed >= tasteClaimed) return result;
-    tasteClaimed = tasteUsed;
+  let laidOut = layOut(tasteClaimed);
+  while (laidOut.tasteUsed < tasteClaimed) {
+    tasteClaimed = laidOut.tasteUsed;
+    const next = layOut(tasteClaimed);
+    if (next.tasteUsed > tasteClaimed) break;
+    laidOut = next;
   }
+  return laidOut.result;
 }
 
 /** Give newly-imported candidates a small, time-decayed first-look window. */

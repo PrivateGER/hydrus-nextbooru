@@ -1461,6 +1461,42 @@ describe("variety pass and exploration", () => {
     expect(new Set(ids).size).toBe(8);
   });
 
+  it("never shows a taste post beside its duplicate when an admitted exploration post blocks later ones", () => {
+    type Item = { id: number; explore?: true };
+    const tasteItems: Item[] = Array.from({ length: 8 }, (_, index) => ({ id: index + 1 }));
+    // 901 shares a group with taste 7, which two pages of three taste posts
+    // each never reach, and one group each with 902 and 903. Letting 901 in
+    // because taste 7 is not shown blocks both others, leaves page two
+    // without exploration, and pulls taste 7 onto it.
+    const exploreItems: Item[] = [
+      { id: 901, explore: true },
+      { id: 902, explore: true },
+      { id: 903, explore: true },
+    ];
+    const groupIdsByPostId = new Map<number, number[]>([
+      [7, [1]],
+      [901, [1, 2, 3]],
+      [902, [2]],
+      [903, [3]],
+    ]);
+
+    const feed = interleaveExploration(tasteItems, exploreItems, {
+      pageSize: 4,
+      pageCount: 2,
+      explorePerPage: 1,
+      exploreShare: 0.25,
+      groupIdsByPostId,
+    });
+
+    const ids = feed.map((item) => item.id);
+    expect(ids.includes(7) && ids.includes(901)).toBe(false);
+    const groups = ids.flatMap((id) => groupIdsByPostId.get(id) ?? []);
+    expect(new Set(groups).size).toBe(groups.length);
+    // Both pages keep their exploration slot.
+    expect(feed).toHaveLength(8);
+    expect(feed.filter((item) => item.explore).map((item) => item.id)).toEqual([902, 903]);
+  });
+
   it("shows every interest on every page when exploration takes part of each page", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
