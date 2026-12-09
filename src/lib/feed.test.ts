@@ -1380,6 +1380,130 @@ describe("variety pass and exploration", () => {
     expect(feed.filter((post) => post.explore).map((post) => post.id)).toEqual([302, 304]);
   });
 
+  it("spreads exploration by actual distance, also between posts below the calibration baseline", () => {
+    // Far from the only member, so all three qualify. 2 is close to 1 (cosine
+    // 0.71) but under the 0.72 baseline, where calibration reads 0; 3 is orthogonal to 1.
+    const baseline = 0.72;
+    const prefixes = new Map([
+      [1, unit([1, 0, 0])],
+      [2, unit([0.71, Math.sqrt(1 - 0.71 * 0.71), 0])],
+      [3, unit([0, 1, 0])],
+      [4, unit([0.99, 0.1, 0])],
+    ]);
+    const members = new Float32Array(unit([0, 0, 1]));
+
+    const picked = selectExploration([1, 2, 4, 3], prefixes, members, 3, {
+      maxSimilarity: 0.35,
+      similarity: (cosine) => Math.max(0, (cosine - baseline) / (1 - baseline)),
+    });
+
+    // First in sample order, then the farthest from it, then the one farthest
+    // from both; the near-twin of the first pick comes last.
+    expect(picked.map((candidate) => candidate.id)).toEqual([1, 3, 2, 4]);
+    expect(picked.map((candidate) => candidate.score)).toEqual([1, 0.75, 0.5, 0.25]);
+  });
+
+  it("lets only taste posts that are shown block an exploration post", () => {
+    type Item = { id: number; explore?: true };
+    const tasteItems: Item[] = Array.from({ length: 16 }, (_, index) => ({ id: index + 1 }));
+    const exploreItems: Item[] = [
+      { id: 901, explore: true },
+      { id: 902, explore: true },
+      { id: 903, explore: true },
+    ];
+    // One page of eight: taste 1-6 and two exploration posts are shown.
+    // 901 shares a group with taste 16 (never shown), 902 with taste 3 (shown).
+    const groupIdsByPostId = new Map<number, number[]>([
+      [16, [77]],
+      [901, [77]],
+      [3, [78]],
+      [902, [78]],
+    ]);
+
+    const feed = interleaveExploration(tasteItems, exploreItems, {
+      pageSize: 8,
+      pageCount: 1,
+      explorePerPage: 2,
+      exploreShare: 0.25,
+      groupIdsByPostId,
+    });
+
+    expect(feed.filter((item) => item.explore).map((item) => item.id)).toEqual([901, 903]);
+    expect(feed.filter((item) => !item.explore).map((item) => item.id)).toEqual([1, 2, 3, 4, 5, 6]);
+  });
+
+  it("keeps a taste post that enters the page only because an exploration post was blocked", () => {
+    type Item = { id: number; explore?: true };
+    const tasteItems: Item[] = Array.from({ length: 12 }, (_, index) => ({ id: index + 1 }));
+    // 901 duplicates taste 7. If both exploration posts got in, taste 7 would
+    // fall off the single page and could not block 901; it must not be shown
+    // next to its duplicate either way.
+    const exploreItems: Item[] = [
+      { id: 901, explore: true },
+      { id: 902, explore: true },
+    ];
+    const dedupeKeyByPostId = new Map<number, string>([
+      [7, "same"],
+      [901, "same"],
+    ]);
+
+    const feed = interleaveExploration(tasteItems, exploreItems, {
+      pageSize: 8,
+      pageCount: 1,
+      explorePerPage: 2,
+      exploreShare: 0.25,
+      dedupeKeyByPostId,
+    });
+
+    const ids = feed.map((item) => item.id);
+    expect(feed).toHaveLength(8);
+    expect(ids.includes(7) && ids.includes(901)).toBe(false);
+    expect(new Set(ids).size).toBe(8);
+  });
+
+  it("shows every interest on every page when exploration takes part of each page", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    // Three equal one-favorite interests along three axes; exploration along the fourth.
+    mocks.favoriteFindMany.mockResolvedValue([favorite(1), favorite(2), favorite(3)]);
+    mocks.vectors.mockImplementation(({ postIds }: { postIds: number[] }) =>
+      Promise.resolve(
+        postIds.map((postId) => {
+          const vector = new Float32Array(4);
+          vector[postId - 1] = 1;
+          return { postId, vector };
+        })
+      )
+    );
+    useAxisNeighbors(8);
+    mocks.sampleUnseen.mockResolvedValue([901, 902]);
+    mocks.prefixes.mockImplementation(({ postIds }: { postIds: number[] }) =>
+      Promise.resolve(
+        new Map(
+          postIds
+            .filter((id) => id > 900)
+            .map((id) => [id, unit([0, 0, 0, id === 901 ? 1 : -1])] as const)
+        )
+      )
+    );
+
+    const feed = await buildFeed({
+      ...TEST_CONFIG,
+      clusterCount: 3,
+      exploreShare: 0.25,
+    });
+
+    // Pages of four: one exploration post and one post from each interest.
+    // Allocating taste in pages of four would give one interest two slots,
+    // and the second page would then miss an interest.
+    expect(feed).toHaveLength(8);
+    for (const page of [feed.slice(0, 4), feed.slice(4, 8)]) {
+      expect(page.filter((post) => post.explore)).toHaveLength(1);
+      const interests = page.filter((post) => !post.explore).map((post) => Math.floor(post.id / 100));
+      expect(interests.sort()).toEqual([1, 2, 3]);
+    }
+  });
+
   it("adds exploration per page in proportion to the taste posts on it", () => {
     type Item = { id: number; explore?: true };
     const taste = (id: number): Item => ({ id });

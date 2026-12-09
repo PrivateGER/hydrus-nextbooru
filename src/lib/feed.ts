@@ -446,8 +446,9 @@ const EXPLORE_CLUSTER = -1;
  * `maxSimilarity`) stays below `maxSimilarity`. That is the part of the
  * library the taste model cannot reach by construction, since every other
  * candidate has to sit near a favorite. Qualifying posts are then ordered
- * farthest-first, each as unlike the earlier picks as possible, so a handful
- * of exploration slots covers several different areas instead of one.
+ * farthest-first starting from the first one, each as unlike the earlier
+ * picks as possible (ties keep sample order), so a handful of exploration
+ * slots covers several different areas instead of one.
  *
  * `prefixById` and the rows of `memberPrefixes` are unit vectors over the
  * same leading dimensions. Scores only encode the order (1 for the first
@@ -463,7 +464,7 @@ export function selectExploration(
   const similarity = options.similarity ?? ((cosine: number) => cosine);
   const memberCount =
     prefixDimensions > 0 ? Math.floor(memberPrefixes.length / prefixDimensions) : 0;
-  const qualifying: { id: number; score: number }[] = [];
+  const qualifying: { id: number }[] = [];
   for (const id of candidateIds) {
     const prefix = prefixById.get(id);
     if (!prefix || prefix.length !== prefixDimensions) continue;
@@ -477,18 +478,37 @@ export function selectExploration(
       if (cosine > nearest) nearest = cosine;
     }
     if (memberCount > 0 && similarity(nearest) >= options.maxSimilarity) continue;
-    qualifying.push({ id, score: 1 });
+    qualifying.push({ id });
   }
-  // Equal relevance turns MMR into farthest-first traversal.
-  const spread = diversifyRanked(qualifying, prefixById, {
-    lambda: 0.5,
-    depth: qualifying.length,
-    similarity,
-  });
-  return spread.map((candidate, rank) => ({
-    id: candidate.id,
-    score: 1 - rank / spread.length,
-  }));
+  // Farthest-first traversal on the RAW cosine: each pick is the candidate
+  // whose nearest earlier pick is farthest away. The mapped similarity is
+  // flat below the model's random-pair baseline, where nearly every pair of
+  // exploration candidates sits, so it cannot tell far apart from unrelated.
+  const vectors = qualifying.map((candidate) => prefixById.get(candidate.id) as Float32Array);
+  const nearestPicked = new Float64Array(qualifying.length).fill(-Infinity);
+  const taken = new Uint8Array(qualifying.length);
+  const spread: number[] = [];
+  for (let step = 0; step < qualifying.length; step++) {
+    let best = -1;
+    for (let index = 0; index < qualifying.length; index++) {
+      if (taken[index] === 0 && (best === -1 || nearestPicked[index] < nearestPicked[best])) {
+        best = index;
+      }
+    }
+    taken[best] = 1;
+    spread.push(qualifying[best].id);
+    const picked = vectors[best];
+    for (let index = 0; index < qualifying.length; index++) {
+      if (taken[index] !== 0) continue;
+      const vector = vectors[index];
+      let cosine = 0;
+      for (let dimension = 0; dimension < prefixDimensions; dimension++) {
+        cosine += vector[dimension] * picked[dimension];
+      }
+      if (cosine > nearestPicked[index]) nearestPicked[index] = cosine;
+    }
+  }
+  return spread.map((id, rank) => ({ id, score: 1 - rank / spread.length }));
 }
 
 /**
@@ -536,8 +556,9 @@ export function spaceExploration<T extends { explore?: true }>(
  * fill their part of a page, exploration shrinks with them (to its share of
  * the taste posts on that page), and once taste is exhausted the feed ends:
  * exploration never takes over a page. Exploration posts that share a group
- * or a dedupe key with any taste post, or with an earlier exploration post,
- * are skipped. Within a page they are spaced evenly ({@link spaceExploration}).
+ * or a dedupe key with a taste post in the result, or with an earlier
+ * exploration post, are skipped; a taste post past the last page blocks
+ * nothing. Within a page they are spaced evenly ({@link spaceExploration}).
  */
 export function interleaveExploration<T extends { id: number; explore?: true }>(
   taste: readonly T[],
@@ -559,49 +580,67 @@ export function interleaveExploration<T extends { id: number; explore?: true }>(
     return [...taste];
   }
   const pageLimit = options.pageCount === undefined ? Infinity : Math.floor(options.pageCount);
-  const takenIds = new Set<number>();
-  const takenGroups = new Set<number>();
-  const takenKeys = new Set<string>();
-  const claim = (item: T): boolean => {
-    const groupIds = options.groupIdsByPostId?.get(item.id) ?? [];
-    const key = options.dedupeKeyByPostId?.get(item.id);
-    if (
-      takenIds.has(item.id) ||
-      groupIds.some((groupId) => takenGroups.has(groupId)) ||
-      (key !== undefined && takenKeys.has(key))
-    ) {
-      return false;
-    }
-    takenIds.add(item.id);
-    for (const groupId of groupIds) takenGroups.add(groupId);
-    if (key !== undefined) takenKeys.add(key);
-    return true;
-  };
-  // Taste posts are already deduplicated among themselves; they all claim first.
-  for (const item of taste) claim(item);
 
-  const result: T[] = [];
-  let tasteCursor = 0;
-  let exploreCursor = 0;
-  for (let page = 0; page < pageLimit && tasteCursor < taste.length; page++) {
-    const tasteLeft = taste.length - tasteCursor;
-    // A full page of taste earns the full exploration allowance; a part-filled
-    // one earns its share of the taste posts it has.
-    const allowed =
-      tasteLeft >= pageSize - explorePerPage
-        ? explorePerPage
-        : Math.min(explorePerPage, Math.round((tasteLeft * share) / (1 - share)));
-    const picked: T[] = [];
-    while (picked.length < allowed && exploreCursor < explore.length) {
-      const candidate = explore[exploreCursor++];
-      if (claim(candidate)) picked.push(candidate);
+  /** Lay out the pages with the first `tasteClaimed` taste posts claiming their groups and keys. */
+  const layOut = (tasteClaimed: number): { result: T[]; tasteUsed: number } => {
+    const takenIds = new Set<number>();
+    const takenGroups = new Set<number>();
+    const takenKeys = new Set<string>();
+    const claim = (item: T): boolean => {
+      const groupIds = options.groupIdsByPostId?.get(item.id) ?? [];
+      const key = options.dedupeKeyByPostId?.get(item.id);
+      if (
+        takenIds.has(item.id) ||
+        groupIds.some((groupId) => takenGroups.has(groupId)) ||
+        (key !== undefined && takenKeys.has(key))
+      ) {
+        return false;
+      }
+      takenIds.add(item.id);
+      for (const groupId of groupIds) takenGroups.add(groupId);
+      if (key !== undefined) takenKeys.add(key);
+      return true;
+    };
+    // Taste posts are already deduplicated among themselves; they claim first.
+    for (let index = 0; index < tasteClaimed; index++) claim(taste[index]);
+
+    const result: T[] = [];
+    let tasteCursor = 0;
+    let exploreCursor = 0;
+    for (let page = 0; page < pageLimit && tasteCursor < taste.length; page++) {
+      const tasteLeft = taste.length - tasteCursor;
+      // A full page of taste earns the full exploration allowance; a part-filled
+      // one earns its share of the taste posts it has.
+      const allowed =
+        tasteLeft >= pageSize - explorePerPage
+          ? explorePerPage
+          : Math.min(explorePerPage, Math.round((tasteLeft * share) / (1 - share)));
+      const picked: T[] = [];
+      while (picked.length < allowed && exploreCursor < explore.length) {
+        const candidate = explore[exploreCursor++];
+        if (claim(candidate)) picked.push(candidate);
+      }
+      const tasteCount = Math.min(tasteLeft, pageSize - picked.length);
+      const pageTaste = taste.slice(tasteCursor, tasteCursor + tasteCount);
+      tasteCursor += tasteCount;
+      result.push(...spaceExploration([...pageTaste, ...picked], pageTaste.length + picked.length));
     }
-    const tasteCount = Math.min(tasteLeft, pageSize - picked.length);
-    const pageTaste = taste.slice(tasteCursor, tasteCursor + tasteCount);
-    tasteCursor += tasteCount;
-    result.push(...spaceExploration([...pageTaste, ...picked], pageTaste.length + picked.length));
+    return { result, tasteUsed: tasteCursor };
+  };
+
+  // Only the taste posts that end up in the result may block an exploration
+  // post, and how many that is depends on how much exploration gets in.
+  // Start from the most taste the pages could hold and shrink the claiming
+  // prefix to what was used: fewer claims only ever admit more exploration,
+  // so the used count falls monotonically and the result never holds a taste
+  // post that did not claim.
+  let tasteClaimed =
+    pageLimit === Infinity ? taste.length : Math.min(taste.length, pageLimit * pageSize);
+  for (;;) {
+    const { result, tasteUsed } = layOut(tasteClaimed);
+    if (tasteUsed >= tasteClaimed) return result;
+    tasteClaimed = tasteUsed;
   }
-  return result;
 }
 
 /** Give newly-imported candidates a small, time-decayed first-look window. */
@@ -1562,18 +1601,29 @@ async function buildFeedUnsafe(
       });
     }
     // Exploration never enters allocation (there it would be backfilled into
-    // every slot taste could not fill). Taste is allocated exactly as it is
-    // without exploration, enough for every page in full; each page then
-    // takes its exploration and fills the rest of its slots with taste.
+    // every slot taste could not fill). Taste is allocated on its own, enough
+    // for every page in full; each page then takes its exploration and fills
+    // the rest of its slots with taste. Cluster quotas are laid out per
+    // allocation page, so when exploration will take its slots on most pages
+    // the allocation page is the taste part of a page: with full-size
+    // allocation pages a feed page would cut across them, and a small
+    // cluster's one slot would land on some pages twice and on others never.
     const pageSize = Math.max(0, Math.floor(config.pageSize));
+    const pageCount = Math.max(0, Math.floor(config.pageCount));
+    const explorePerPage = Math.round(pageSize * exploreShare);
+    const exploreFillsMostPages = explore.length * 2 >= explorePerPage * pageCount;
+    const tastePageSize =
+      explorePerPage > 0 && exploreFillsMostPages
+        ? Math.max(1, pageSize - explorePerPage)
+        : pageSize;
     const dedupeKeyByPostId = perceptualKeyByPostId(postRows);
     const allocated = allocateAcrossClusters(
       rankedByCluster,
       massByCluster,
       groupIdsByPostId,
       {
-        pageSize: config.pageSize,
-        pageCount: config.pageCount,
+        pageSize: tastePageSize,
+        pageCount: Math.ceil((pageSize * pageCount) / tastePageSize),
         floorShare: config.floorShare,
       },
       dedupeKeyByPostId
@@ -1583,8 +1633,8 @@ async function buildFeedUnsafe(
       explore,
       {
         pageSize,
-        pageCount: config.pageCount,
-        explorePerPage: Math.round(pageSize * exploreShare),
+        pageCount,
+        explorePerPage,
         exploreShare,
         groupIdsByPostId,
         dedupeKeyByPostId,
