@@ -396,7 +396,13 @@ export function allocateAcrossClusters<T extends { id: number }>(
   // beside one dominant one): each floored quota then rounds down to 0 and
   // there are fewer remainder slots than such clusters. Those left without a
   // slot take one from whichever cluster currently holds the most.
-  if (config.floorShare > 0 && clusters.length <= pageSize) {
+  let clustersWithCandidates = 0;
+  for (let index = 0; index < clusters.length; index += 1) {
+    if ((rankedByCluster.get(clusters[index])?.length ?? 0) > 0) {
+      clustersWithCandidates += 1;
+    }
+  }
+  if (config.floorShare > 0 && clustersWithCandidates <= pageSize) {
     for (let index = 0; index < clustersByMass.length; index += 1) {
       const cluster = clustersByMass[index];
       if (

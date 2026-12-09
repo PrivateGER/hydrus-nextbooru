@@ -490,6 +490,34 @@ describe("allocateAcrossClusters", () => {
     }
   });
 
+  it("counts only clusters with candidates against the page when reserving slots", () => {
+    // Six clusters on a four-slot page, but only three have anything to show.
+    const ranked = new Map<number, { id: number }[]>([
+      [0, items(1, 20)],
+      [1, []],
+      [2, items(2001, 20)],
+      [3, []],
+      [4, items(4001, 20)],
+      [5, []],
+    ]);
+    const masses = new Map([
+      [0, 1000],
+      [1, 1],
+      [2, 1],
+      [3, 1],
+      [4, 1],
+      [5, 1],
+    ]);
+
+    const allocated = allocateAcrossClusters(ranked, masses, new Map(), {
+      pageSize: 4,
+      pageCount: 1,
+      floorShare: 0.02,
+    });
+
+    expect(allocated.map((entry) => entry.cluster).sort()).toEqual([0, 0, 2, 4]);
+  });
+
   it("leaves quotas alone without a floor", () => {
     const ranked = new Map(
       Array.from({ length: 16 }, (_, cluster) => [cluster, items(cluster * 1000 + 1, 100)]),
