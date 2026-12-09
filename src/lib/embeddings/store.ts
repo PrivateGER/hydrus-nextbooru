@@ -668,8 +668,10 @@ export async function findNearestByVector(options: {
 
 /**
  * Posts the user has seen (a card impression, or any visit) that are not
- * favorites and not in `excludeIds`, with raw cosine similarity to `vector`
- * of at least `minScore`, nearest first, at most `limit`.
+ * favorites, not in a group with a favorite, and not in `excludeIds`, with
+ * raw cosine similarity to `vector` of at least `minScore`, nearest first,
+ * at most `limit`. The other pages of a favorited set were not passed over:
+ * a favorite stands for its whole group, as it does in the feed.
  *
  * For the taste profile's per-theme look-alikes. Deliberately an exact scan
  * over the seen set rather than an ANN page filtered afterwards: in a theme
@@ -713,6 +715,13 @@ export async function findSeenNonFavoritesNear(options: {
         AND pe.status = 'COMPLETE'::"EmbeddingStatus"
         AND pe.embedding IS NOT NULL
         AND NOT EXISTS (SELECT 1 FROM "Favorite" f WHERE f."postId" = pe."postId")
+        AND NOT EXISTS (
+          SELECT 1
+          FROM "PostGroup" own_group
+          JOIN "PostGroup" sibling_group ON sibling_group."groupId" = own_group."groupId"
+          JOIN "Favorite" sibling_favorite ON sibling_favorite."postId" = sibling_group."postId"
+          WHERE own_group."postId" = pe."postId"
+        )
         AND NOT (pe."postId" = ANY(${excludeIds}::int[]))
     )
     SELECT "postId", score FROM scored
