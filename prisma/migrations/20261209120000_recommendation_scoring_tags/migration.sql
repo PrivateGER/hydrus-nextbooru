@@ -189,6 +189,8 @@ BEGIN
         AND t."postCount" > 1
         AND t."postCount" <= v_max_pc
         AND t."idfWeight" > 0
+        -- No scoring tags, so no candidate scan, for a seed without a norm.
+        AND EXISTS (SELECT 1 FROM source_post)
       ORDER BY t."idfWeight" DESC, pt."tagId"
       LIMIT p_max_source_tags
     ),
