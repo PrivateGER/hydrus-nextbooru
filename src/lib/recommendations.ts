@@ -1,4 +1,3 @@
-import { Prisma } from "@/generated/prisma/client";
 import { prisma } from "@/lib/db";
 import { postCardSelect } from "@/lib/post-select";
 import type { PostSummary } from "@/types/post";
@@ -266,6 +265,9 @@ async function computeAndCacheRecommendations(
         })
       : [];
   const postMap = new Map(posts.map((p) => [p.id, p]));
+  // A post deleted since the function ran (sync cleanup) cannot be cached:
+  // its row would violate the recommendedId foreign key and fail the whole write.
+  const cacheable = rawResults.filter((r) => postMap.has(r.recommended_id));
 
   // The transaction holds a shared lock on the generation row while it writes,
   // so a bump cannot interleave after this check. A newer generation's rows are
@@ -277,9 +279,9 @@ async function computeAndCacheRecommendations(
     await tx.postRecommendation.deleteMany({
       where: { postId, generation: { lte: generation } },
     });
-    if (rawResults.length > 0) {
+    if (cacheable.length > 0) {
       await tx.postRecommendation.createMany({
-        data: rawResults.map((r) => ({
+        data: cacheable.map((r) => ({
           postId,
           recommendedId: r.recommended_id,
           score: r.score,
@@ -387,12 +389,9 @@ export async function getTagNeighborhoodsForSeeds(
 
   if (idsToCompute.length > 0) {
     const batchPromise = (async (): Promise<Map<number, RecommendedPost[]>> => {
-      const idsLiteral = Prisma.raw(
-        `ARRAY[${idsToCompute.map((id) => Math.trunc(id)).join(",")}]::integer[]`
-      );
       const rawResults = await prisma.$queryRaw<
         { source_id: number; recommended_id: number; score: number }[]
-      >`SELECT * FROM compute_recommendations_for_posts(${idsLiteral}, ${MAX_RECOMMENDATION_LIMIT}::int, ${MAX_SOURCE_TAGS}::int)`;
+      >`SELECT * FROM compute_recommendations_for_posts(${idsToCompute}::int[], ${MAX_RECOMMENDATION_LIMIT}::int, ${MAX_SOURCE_TAGS}::int)`;
 
       const recommendedIds = [...new Set(rawResults.map((row) => row.recommended_id))];
       const posts =
@@ -403,6 +402,8 @@ export async function getTagNeighborhoodsForSeeds(
             })
           : [];
       const postMap = new Map(posts.map((post) => [post.id, post]));
+      // See computeAndCacheRecommendations: rows of since-deleted posts are not cached.
+      const cacheable = rawResults.filter((row) => postMap.has(row.recommended_id));
       const freshBySeed = new Map<number, RecommendedPost[]>();
 
       for (const row of rawResults) {
@@ -440,9 +441,9 @@ export async function getTagNeighborhoodsForSeeds(
             generation: { lte: generation },
           },
         });
-        if (rawResults.length > 0) {
+        if (cacheable.length > 0) {
           await tx.postRecommendation.createMany({
-            data: rawResults.map((row) => ({
+            data: cacheable.map((row) => ({
               postId: row.source_id,
               recommendedId: row.recommended_id,
               score: row.score,
