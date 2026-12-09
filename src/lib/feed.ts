@@ -689,6 +689,8 @@ interface FeedBuildResult {
 interface FeedVectorCache {
   key: string;
   vectors: Map<number, Float32Array>;
+  /** Tail of the fill queue; see {@link loadMemberVectors}. */
+  pending: Promise<void>;
 }
 
 interface FeedCentroidCache {
@@ -865,6 +867,49 @@ async function diversifyClusters(
     });
     rankedByCluster.set(cluster, [...head, ...ranked.slice(poolSize)]);
   }
+}
+
+/**
+ * The stored vector of each listed member that has one, fetching those the
+ * cache lacks. Like {@link loadMemberNeighbors}, the fetch, the eviction of
+ * vectors that belong to no listed member, and the read all happen in one
+ * turn of the cache's queue, and the caller gets a snapshot. Overlapping
+ * builds with different member sets therefore cannot evict a vector between
+ * another build's check for it and its use: a build that found a member
+ * cached, then lost it to an older build's eviction, would fit its model
+ * without that member.
+ */
+async function loadMemberVectors(
+  cache: FeedVectorCache,
+  memberIds: readonly number[],
+  embeddingConfig: EmbeddingConfig
+): Promise<Map<number, Float32Array>> {
+  const fill = cache.pending.then(async () => {
+    const missing = memberIds.filter((postId) => !cache.vectors.has(postId));
+    if (missing.length > 0) {
+      const rows = await getEmbeddingVectorsForPosts({
+        postIds: missing,
+        config: embeddingConfig,
+      });
+      for (const row of rows) cache.vectors.set(row.postId, row.vector);
+    }
+    const wanted = new Set(memberIds);
+    for (const postId of cache.vectors.keys()) {
+      if (!wanted.has(postId)) cache.vectors.delete(postId);
+    }
+    const snapshot = new Map<number, Float32Array>();
+    for (const postId of memberIds) {
+      const vector = cache.vectors.get(postId);
+      if (vector) snapshot.set(postId, vector);
+    }
+    return snapshot;
+  });
+  // The queue only orders fills; a failed fill must not fail the next one.
+  cache.pending = fill.then(
+    () => undefined,
+    () => undefined
+  );
+  return fill;
 }
 
 type MemberNeighbors = readonly { id: number; score: number }[];
@@ -1272,23 +1317,18 @@ async function buildFeedUnsafe(
     const cacheKey = embeddingConfigKey(embeddingConfig);
     let vectorCache = globalForTaste.__feedVectors;
     if (!vectorCache || vectorCache.key !== cacheKey) {
-      vectorCache = { key: cacheKey, vectors: new Map() };
+      vectorCache = { key: cacheKey, vectors: new Map(), pending: Promise.resolve() };
       globalForTaste.__feedVectors = vectorCache;
       globalForTaste.__feedCentroids = undefined;
     }
-    const missingIds = members
-      .map((member) => member.postId)
-      .filter((postId) => !vectorCache.vectors.has(postId));
-    if (missingIds.length > 0) {
-      const rows = await getEmbeddingVectorsForPosts({
-        postIds: missingIds,
-        config: embeddingConfig,
-      });
-      for (const row of rows) vectorCache.vectors.set(row.postId, row.vector);
-    }
+    const memberVectors = await loadMemberVectors(
+      vectorCache,
+      members.map((member) => member.postId),
+      embeddingConfig
+    );
 
     const embeddedMembers = members.filter((member) =>
-      vectorCache.vectors.has(member.postId)
+      memberVectors.has(member.postId)
     );
     if (embeddedMembers.length === 0) {
       return rankFallback(collapsedFavorites, excluded, now, config, false);
@@ -1297,7 +1337,7 @@ async function buildFeedUnsafe(
       embeddedMembers.length * embeddingConfig.dimensions
     );
     for (let row = 0; row < embeddedMembers.length; row++) {
-      const vector = vectorCache.vectors.get(embeddedMembers[row].postId);
+      const vector = memberVectors.get(embeddedMembers[row].postId);
       if (!vector) continue;
       vectors.set(vector, row * embeddingConfig.dimensions);
     }
@@ -1317,10 +1357,6 @@ async function buildFeedUnsafe(
       seedBucket,
       warmStart
     );
-    const currentMemberIds = new Set(members.map((member) => member.postId));
-    for (const postId of vectorCache.vectors.keys()) {
-      if (!currentMemberIds.has(postId)) vectorCache.vectors.delete(postId);
-    }
     const centroids = new Float32Array(
       model.clusters.length * embeddingConfig.dimensions
     );

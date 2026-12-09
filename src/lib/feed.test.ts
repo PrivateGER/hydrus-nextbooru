@@ -317,6 +317,40 @@ describe("taste-cluster build", () => {
     fitSpy.mockRestore();
   });
 
+  it("keeps a cached member in a build that overlaps an older build without that member", async () => {
+    const fitSpy = vi.spyOn(taste, "fitTasteModel");
+    await buildFeed(TEST_CONFIG);
+    // Posts 1 and 2 are cached. An older build (without post 2) and a newer
+    // one (with post 2 again, plus post 11) are both held at their fetches.
+    const release = new Map<number, () => void>();
+    mocks.vectors.mockImplementation(({ postIds }: { postIds: number[] }) => {
+      const rows = postIds.map((postId) => ({ postId, vector: new Float32Array([0, 1, 0, 0]) }));
+      const held = [10, 11].find((postId) => postIds.includes(postId));
+      if (held === undefined) return Promise.resolve(rows);
+      return new Promise((resolve) => release.set(held, () => resolve(rows)));
+    });
+    mocks.favoriteFindMany.mockResolvedValueOnce([favorite(1), favorite(10)]);
+    const older = buildFeed(TEST_CONFIG);
+    await vi.waitFor(() => expect(release.has(10)).toBe(true));
+    mocks.favoriteFindMany.mockResolvedValueOnce([favorite(1), favorite(2), favorite(11)]);
+    const newer = buildFeed(TEST_CONFIG);
+    await vi.waitFor(() => expect(mocks.favoriteFindMany).toHaveBeenCalledTimes(3));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // The older build finishes first and evicts post 2, which it does not know.
+    release.get(10)!();
+    await older;
+    await vi.waitFor(() => expect(release.has(11)).toBe(true));
+    release.get(11)!();
+    await newer;
+
+    const newerMembers = fitSpy.mock.calls
+      .map(([members]) => members.map((member) => member.postId))
+      .find((ids) => ids.includes(11));
+    expect(newerMembers).toEqual([1, 2, 11]);
+    fitSpy.mockRestore();
+  });
+
   it("reuses centroids after a min-size merge reduces the fitted cluster count", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
